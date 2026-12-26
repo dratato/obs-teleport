@@ -35,6 +35,7 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"math"
 	"runtime"
 	"time"
 	"unsafe"
@@ -43,7 +44,179 @@ import (
 const (
 	maxJPEGDimension     = 16384
 	maxDecodedFrameBytes = 128 * 1024 * 1024
+	jpegWireHeaderBytes  = 16 + 88 // Header (16) + ImageHeader (88)
+	waveWireHeaderBytes  = 16 + 16 // Header (16) + WaveHeader (16)
 )
+
+type tjEncoder struct {
+	ctx C.tjhandle
+}
+
+func newTJEncoder() *tjEncoder {
+	return &tjEncoder{}
+}
+
+func (e *tjEncoder) ensureHandle() error {
+	if e.ctx != nil {
+		return nil
+	}
+	ctx := C.tj3_init(C.TJINIT_COMPRESS)
+	if ctx == nil {
+		return errors.New("tj3Init compress failed")
+	}
+	e.ctx = ctx
+	return nil
+}
+
+func (e *tjEncoder) Close() {
+	if e.ctx != nil {
+		C.tj3Destroy(e.ctx)
+		e.ctx = nil
+	}
+}
+
+func (e *tjEncoder) reset() {
+	e.Close()
+}
+
+// Encode compresses p.Image directly into a pooled wire-format sendPacket with zero extra JPEG copy.
+func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
+	if p == nil || p.Image == nil {
+		return nil, errors.New("nil packet or image")
+	}
+	if err := e.ensureHandle(); err != nil {
+		return nil, err
+	}
+
+	if C.tj3Set(e.ctx, C.TJPARAM_NOREALLOC, 1) != 0 ||
+		C.tj3Set(e.ctx, C.TJPARAM_QUALITY, C.int(p.Quality)) != 0 {
+		msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+		e.reset()
+		return nil, fmt.Errorf("jpeg param setup failed: %s", msg)
+	}
+
+	var (
+		subsampling C.int
+		maxJPEG     C.size_t
+		size        C.size_t
+		tmp         *C.uchar
+		pinner      runtime.Pinner
+		outBuf      *bytes.Buffer
+		wireBuf     []byte
+	)
+
+	releaseOnErr := func() {
+		if outBuf != nil && outPool != nil {
+			outPool.Put(outBuf)
+		}
+	}
+
+	writeHeaders := func(payloadSize int32) {
+		copy(wireBuf[0:4], []byte{'J', 'P', 'E', 'G'})
+		binary.LittleEndian.PutUint64(wireBuf[4:12], p.Header.Timestamp)
+		binary.LittleEndian.PutUint32(wireBuf[12:16], uint32(payloadSize))
+		off := 16
+		for _, v := range p.ImageHeader.ColorMatrix {
+			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+			off += 4
+		}
+		for _, v := range p.ImageHeader.ColorRangeMin {
+			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+			off += 4
+		}
+		for _, v := range p.ImageHeader.ColorRangeMax {
+			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+			off += 4
+		}
+	}
+
+	switch img := p.Image.(type) {
+	case *image.YCbCr:
+		if len(img.Y) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+			return nil, errors.New("empty yuv image")
+		}
+		switch img.SubsampleRatio {
+		case image.YCbCrSubsampleRatio420:
+			subsampling = C.TJSAMP_420
+		case image.YCbCrSubsampleRatio422:
+			subsampling = C.TJSAMP_422
+		case image.YCbCrSubsampleRatio444:
+			subsampling = C.TJSAMP_444
+		default:
+			return nil, errors.New("invalid subsampling")
+		}
+
+		if C.tj3Set(e.ctx, C.TJPARAM_SUBSAMP, subsampling) != 0 ||
+			C.tj3Set(e.ctx, C.TJPARAM_COLORSPACE, C.TJCS_YCbCr) != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+			e.reset()
+			return nil, fmt.Errorf("jpeg yuv param failed: %s", msg)
+		}
+
+		maxJPEG = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), subsampling)
+		if maxJPEG == 0 {
+			return nil, errors.New("invalid jpeg output buffer size")
+		}
+
+		outBuf = outPool.Get().(*bytes.Buffer)
+		totalCap := jpegWireHeaderBytes + int(maxJPEG)
+		outBuf.Grow(totalCap)
+		wireBuf = outBuf.Bytes()[:totalCap]
+
+		size = maxJPEG
+		tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
+		pinner.Pin(tmp)
+		rc := C.tj3CompressFromYUV8(e.ctx, (*C.uchar)(&img.Y[0]), C.int(img.Rect.Dx()), 1, C.int(img.Rect.Dy()), &tmp, &size)
+		pinner.Unpin()
+		if rc != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+			e.reset()
+			releaseOnErr()
+			return nil, fmt.Errorf("jpeg yuv compress failed: %s", msg)
+		}
+	case *image.RGBA:
+		if len(img.Pix) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+			return nil, errors.New("empty rgba image")
+		}
+		if C.tj3Set(e.ctx, C.TJPARAM_SUBSAMP, C.TJSAMP_444) != 0 ||
+			C.tj3Set(e.ctx, C.TJPARAM_COLORSPACE, C.TJCS_RGB) != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+			e.reset()
+			return nil, fmt.Errorf("jpeg rgb param failed: %s", msg)
+		}
+
+		maxJPEG = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), C.TJSAMP_444)
+		if maxJPEG == 0 {
+			return nil, errors.New("invalid jpeg output buffer size")
+		}
+
+		outBuf = outPool.Get().(*bytes.Buffer)
+		totalCap := jpegWireHeaderBytes + int(maxJPEG)
+		outBuf.Grow(totalCap)
+		wireBuf = outBuf.Bytes()[:totalCap]
+
+		size = maxJPEG
+		tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
+		pinner.Pin(tmp)
+		// Preserve upstream TJPF_BGRX wire byte order for compatibility with existing receivers.
+		rc := C.tj3Compress8(e.ctx, (*C.uchar)(&img.Pix[0]), C.int(img.Rect.Dx()), 0, C.int(img.Rect.Dy()), C.TJPF_BGRX, &tmp, &size)
+		pinner.Unpin()
+		if rc != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+			e.reset()
+			releaseOnErr()
+			return nil, fmt.Errorf("jpeg rgb compress failed: %s", msg)
+		}
+	default:
+		return nil, errors.New("invalid image type")
+	}
+
+	p.Header.Type = [4]byte{'J', 'P', 'E', 'G'}
+	p.Header.Size = int32(size)
+	writeHeaders(int32(size))
+
+	return newPooledSendPacket(outBuf, jpegWireHeaderBytes+int(size), false, outPool), nil
+}
 
 type Packet struct {
 	Header         Header
@@ -231,76 +404,18 @@ func (d *tjDecoder) Decode(p *Packet, pool *Pool) (int64, error) {
 }
 
 func (p *Packet) ToJPEG(pool *Pool) {
-	ctx := C.tj3_init(C.TJINIT_COMPRESS)
-	defer C.tj3Destroy(ctx)
+	enc := newTJEncoder()
+	defer enc.Close()
 
-	C.tj3Set(ctx, C.TJPARAM_NOREALLOC, 1)
-	C.tj3Set(ctx, C.TJPARAM_QUALITY, C.int(p.Quality))
-
-	var (
-		buf         []byte
-		subsampling C.int
-		tmp         *C.uchar
-		size        C.size_t
-		pinner      runtime.Pinner
-	)
-
-	switch p.Image.(type) {
-	case *image.YCbCr:
-		img := p.Image.(*image.YCbCr)
-
-		switch img.SubsampleRatio {
-		case image.YCbCrSubsampleRatio420:
-			subsampling = C.TJSAMP_420
-		case image.YCbCrSubsampleRatio422:
-			subsampling = C.TJSAMP_422
-		case image.YCbCrSubsampleRatio444:
-			subsampling = C.TJSAMP_444
-		default:
-			panic(errors.New("invalid subsampling"))
-		}
-
-		C.tj3Set(ctx, C.TJPARAM_SUBSAMP, subsampling)
-
-		size = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), subsampling)
-
-		buf = make([]byte, int(size))
-		tmp = (*C.uchar)(&buf[0])
-
-		pinner.Pin(tmp)
-		C.tj3CompressFromYUV8(ctx, (*C.uchar)(&img.Y[0]), C.int(img.Rect.Dx()), 1, C.int(img.Rect.Dy()), &tmp, &size)
-		pinner.Unpin()
-	case *image.RGBA:
-		img := p.Image.(*image.RGBA)
-
-		C.tj3Set(ctx, C.TJPARAM_SUBSAMP, C.TJSAMP_444)
-		C.tj3Set(ctx, C.TJPARAM_COLORSPACE, C.TJCS_RGB)
-
-		size = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), C.TJSAMP_444)
-
-		buf = make([]byte, int(size))
-		tmp = (*C.uchar)(&buf[0])
-
-		pinner.Pin(tmp)
-		C.tj3Compress8(ctx, (*C.uchar)(&img.Pix[0]), C.int(img.Rect.Dx()), 0, C.int(img.Rect.Dy()), C.TJPF_BGRX, &tmp, &size)
-		pinner.Unpin()
-	default:
-		panic(errors.New("invalid image type"))
+	outPool := NewPool(1)
+	pkt, err := enc.Encode(p, outPool)
+	if err != nil {
+		panic(err)
 	}
-
-	buf = buf[:int(size)]
-
 	p.Image = nil
-
-	p.Header.Type = [4]byte{'J', 'P', 'E', 'G'}
-	p.Header.Size = int32(len(buf))
-
-	h := bytes.Buffer{}
-
-	binary.Write(&h, binary.LittleEndian, &p.Header)
-	binary.Write(&h, binary.LittleEndian, &p.ImageHeader)
-
-	p.Buffer = append(h.Bytes(), buf...)
+	p.Buffer = make([]byte, len(pkt.data))
+	copy(p.Buffer, pkt.data)
+	pkt.release()
 }
 
 func (p *Packet) FromJPEG(pool *Pool) {
@@ -583,16 +698,16 @@ func (p *Packet) ToWAVE(info *C.struct_audio_output_info, frames C.uint32_t, dat
 		Frames:     int32(frames),
 	}
 
-	h := bytes.Buffer{}
+	p.Buffer = make([]byte, waveWireHeaderBytes+int(p.Header.Size))
+	copy(p.Buffer[0:4], []byte{'W', 'A', 'V', 'E'})
+	binary.LittleEndian.PutUint64(p.Buffer[4:12], p.Header.Timestamp)
+	binary.LittleEndian.PutUint32(p.Buffer[12:16], uint32(p.Header.Size))
+	binary.LittleEndian.PutUint32(p.Buffer[16:20], uint32(p.WaveHeader.Format))
+	binary.LittleEndian.PutUint32(p.Buffer[20:24], uint32(p.WaveHeader.SampleRate))
+	binary.LittleEndian.PutUint32(p.Buffer[24:28], uint32(p.WaveHeader.Speakers))
+	binary.LittleEndian.PutUint32(p.Buffer[28:32], uint32(p.WaveHeader.Frames))
 
-	binary.Write(&h, binary.LittleEndian, &p.Header)
-	binary.Write(&h, binary.LittleEndian, &p.WaveHeader)
-
-	p.Buffer = make([]byte, h.Len()+int(p.Header.Size))
-
-	copy(p.Buffer, h.Bytes())
-
-	wave := p.Buffer[len(p.Buffer)-int(p.Header.Size):]
+	wave := p.Buffer[waveWireHeaderBytes:]
 
 	switch info.format {
 	case C.AUDIO_FORMAT_32BIT_PLANAR:

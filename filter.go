@@ -37,6 +37,7 @@ import (
 	"runtime/cgo"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -46,10 +47,13 @@ type teleportFilter struct {
 	sync.WaitGroup
 	Announcer
 	Sender
-	pool   *Pool
-	done   chan any
-	filter *C.obs_source_t
-	queue  []*Packet
+	pool            *Pool
+	outPool         *Pool
+	enc             *encodePipeline
+	done            chan any
+	filter          *C.obs_source_t
+	cachedQuality   atomic.Int32
+	qualityLoadedAt atomic.Int64
 }
 
 //export filter_get_name
@@ -69,16 +73,45 @@ func filter_audio_get_name(type_data C.uintptr_t) *C.char {
 
 //export filter_create
 func filter_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
+	inPool := NewBoundedPool(10, defaultMaxPoolBufferSize)
+	outPool := NewBoundedPool(24, defaultMaxSendBufCap)
 	h := &teleportFilter{
-		done:   make(chan any),
-		filter: source,
-		pool:   NewPool(10),
+		done:    make(chan any),
+		filter:  source,
+		pool:    inPool,
+		outPool: outPool,
 	}
+	h.enc = newEncodePipeline(
+		defaultEncoderConfig(),
+		inPool,
+		outPool,
+		func() frameEncoder { return newTJEncoder() },
+		h.SenderSendPacket,
+		func(level int, msg string) { blog(C.int(level), msg) },
+	)
+	h.refreshQuality(true)
+	h.enc.Start()
 
 	h.Add(1)
 	go filter_loop(h)
 
 	return C.uintptr_t(cgo.NewHandle(h))
+}
+
+func (h *teleportFilter) refreshQuality(force bool) int {
+	now := time.Now().UnixNano()
+	if !force {
+		last := h.qualityLoadedAt.Load()
+		if last != 0 && now-last < int64(time.Second) {
+			return int(h.cachedQuality.Load())
+		}
+	}
+	settings := C.obs_source_get_settings(h.filter)
+	q := int32(C.obs_data_get_int(settings, quality_str))
+	C.obs_data_release(settings)
+	h.cachedQuality.Store(q)
+	h.qualityLoadedAt.Store(now)
+	return int(q)
 }
 
 //export filter_destroy
@@ -87,6 +120,8 @@ func filter_destroy(data C.uintptr_t) {
 
 	h.done <- nil
 	h.Wait()
+
+	h.enc.Stop()
 
 	close(h.done)
 
@@ -141,6 +176,9 @@ func filter_update(data C.uintptr_t, settings *C.obs_data_t) {
 	h.done <- nil
 	h.Wait()
 
+	h.refreshQuality(true)
+	h.enc.Reset()
+
 	h.Add(1)
 	go filter_loop(h)
 }
@@ -158,14 +196,12 @@ func filter_video(data C.uintptr_t, frame *C.struct_obs_source_frame) *C.struct_
 			Timestamp: uint64(frame.timestamp),
 		},
 		ImageBuffer: h.pool.Get().(*bytes.Buffer),
+		Quality:     h.refreshQuality(false),
 	}
-
-	settings := C.obs_source_get_settings(h.filter)
-	p.Quality = int(C.obs_data_get_int(settings, quality_str))
-	C.obs_data_release(settings)
 
 	p.ToImage(frame.width, frame.height, frame.format, frame.data)
 	if p.Image == nil {
+		p.releaseBuffers(h.pool)
 		return frame
 	}
 
@@ -183,35 +219,7 @@ func filter_video(data C.uintptr_t, frame *C.struct_obs_source_frame) *C.struct_
 		C.video_format_get_parameters(C.VIDEO_CS_SRGB, C.VIDEO_RANGE_FULL, (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorMatrix[0])), (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorRangeMin[0])), (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorRangeMax[0])))
 	}
 
-	h.Lock()
-	h.queue = append(h.queue, p)
-
-	queueSize := time.Duration(h.queue[len(h.queue)-1].Header.Timestamp - h.queue[0].Header.Timestamp)
-
-	if queueSize > time.Second {
-		blog(C.LOG_WARNING, "encoder queue exceeded: "+queueSize.String())
-	}
-	h.Unlock()
-
-	h.Add(1)
-	go func(p *Packet) {
-		defer h.Done()
-
-		p.ToJPEG(h.pool)
-
-		h.Lock()
-		defer h.Unlock()
-
-		p.DoneProcessing = true
-
-		for len(h.queue) > 0 && h.queue[0].DoneProcessing {
-			h.SenderSend(h.queue[0].Buffer)
-			h.pool.Put(h.queue[0].ImageBuffer)
-
-			h.queue[0] = nil
-			h.queue = h.queue[1:]
-		}
-	}(p)
+	h.enc.Enqueue(p)
 
 	return frame
 }
@@ -235,7 +243,7 @@ func filter_audio(data C.uintptr_t, frames *C.struct_obs_audio_data) *C.struct_o
 
 	p.ToWAVE(info, frames.frames, frames.data)
 
-	h.SenderSend(p.Buffer)
+	h.SenderSendPacket(newOwnedSendPacket(p.Buffer, true))
 
 	return frames
 }

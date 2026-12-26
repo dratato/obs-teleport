@@ -30,6 +30,7 @@ import (
 	"runtime/cgo"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -39,11 +40,13 @@ type teleportOutput struct {
 	sync.WaitGroup
 	Announcer
 	Sender
-	pool         *Pool
-	done         chan any
-	output       *C.obs_output_t
-	queue        []*Packet
-	laggedFrames int
+	pool            *Pool
+	outPool         *Pool
+	enc             *encodePipeline
+	done            chan any
+	output          *C.obs_output_t
+	cachedQuality   atomic.Int32
+	qualityLoadedAt atomic.Int64
 }
 
 //export output_get_name
@@ -53,10 +56,22 @@ func output_get_name(type_data C.uintptr_t) *C.char {
 
 //export output_create
 func output_create(settings *C.obs_data_t, output *C.obs_output_t) C.uintptr_t {
+	inPool := NewBoundedPool(10, defaultMaxPoolBufferSize)
+	outPool := NewBoundedPool(24, defaultMaxSendBufCap)
 	h := &teleportOutput{
-		output: output,
-		pool:   NewPool(10),
+		output:  output,
+		pool:    inPool,
+		outPool: outPool,
 	}
+	h.enc = newEncodePipeline(
+		defaultEncoderConfig(),
+		inPool,
+		outPool,
+		func() frameEncoder { return newTJEncoder() },
+		h.SenderSendPacket,
+		func(level int, msg string) { blog(C.int(level), msg) },
+	)
+	h.enc.Start()
 
 	return C.uintptr_t(cgo.NewHandle(h))
 }
@@ -66,6 +81,7 @@ func output_destroy(data C.uintptr_t) {
 	h := cgo.Handle(data).Value().(*teleportOutput)
 
 	h.stop()
+	h.enc.Stop()
 	cgo.Handle(data).Delete()
 }
 
@@ -96,12 +112,29 @@ func output_start(data C.uintptr_t) C.bool {
 	}
 
 	h.done = make(chan any)
-	h.laggedFrames = 0
+	h.refreshQuality(true)
+	h.enc.Reset()
 
 	h.Add(1)
 	go h.outputLoop()
 
 	return true
+}
+
+func (h *teleportOutput) refreshQuality(force bool) int {
+	now := time.Now().UnixNano()
+	if !force {
+		last := h.qualityLoadedAt.Load()
+		if last != 0 && now-last < int64(time.Second) {
+			return int(h.cachedQuality.Load())
+		}
+	}
+	settings := C.obs_source_get_settings(dummy)
+	q := int32(C.obs_data_get_int(settings, quality_str))
+	C.obs_data_release(settings)
+	h.cachedQuality.Store(q)
+	h.qualityLoadedAt.Store(now)
+	return int(q)
 }
 
 //export output_stop
@@ -119,6 +152,7 @@ func (h *teleportOutput) stop() {
 
 	close(h.done)
 	h.Wait()
+	h.enc.Reset()
 	h.done = nil
 }
 
@@ -138,11 +172,8 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 			Timestamp: uint64(frame.timestamp),
 		},
 		ImageBuffer: h.pool.Get().(*bytes.Buffer),
+		Quality:     h.refreshQuality(false),
 	}
-
-	settings := C.obs_source_get_settings(dummy)
-	p.Quality = int(C.obs_data_get_int(settings, quality_str))
-	C.obs_data_release(settings)
 
 	video := C.obs_output_video(h.output)
 	info := C.video_output_get_info(video)
@@ -159,41 +190,13 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 
 	p.ToImage(C.obs_output_get_width(h.output), C.obs_output_get_height(h.output), format, frame.data)
 	if p.Image == nil {
+		p.releaseBuffers(h.pool)
 		return
 	}
 
 	C.video_format_get_parameters(info.colorspace, info._range, (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorMatrix[0])), (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorRangeMin[0])), (*C.float)(unsafe.Pointer(&p.ImageHeader.ColorRangeMax[0])))
 
-	h.Lock()
-	h.queue = append(h.queue, p)
-
-	queueSize := time.Duration(h.queue[len(h.queue)-1].Header.Timestamp - h.queue[0].Header.Timestamp)
-
-	if queueSize > time.Second {
-		blog(C.LOG_WARNING, "encoder queue exceeded: "+queueSize.String())
-		h.laggedFrames++
-	}
-	h.Unlock()
-
-	h.Add(1)
-	go func(p *Packet) {
-		defer h.Done()
-
-		p.ToJPEG(h.pool)
-
-		h.Lock()
-		defer h.Unlock()
-
-		p.DoneProcessing = true
-
-		for len(h.queue) > 0 && h.queue[0].DoneProcessing {
-			h.SenderSend(h.queue[0].Buffer)
-			h.pool.Put(h.queue[0].ImageBuffer)
-
-			h.queue[0] = nil
-			h.queue = h.queue[1:]
-		}
-	}(p)
+	h.enc.Enqueue(p)
 }
 
 //export output_raw_audio
@@ -215,17 +218,14 @@ func output_raw_audio(data C.uintptr_t, frames *C.struct_audio_data) {
 
 	p.ToWAVE(info, frames.frames, frames.data)
 
-	h.SenderSend(p.Buffer)
+	h.SenderSendPacket(newOwnedSendPacket(p.Buffer, true))
 }
 
 //export output_get_dropped_frames
 func output_get_dropped_frames(data C.uintptr_t) C.int {
 	h := cgo.Handle(data).Value().(*teleportOutput)
 
-	h.Lock()
-	defer h.Unlock()
-
-	return C.int(h.laggedFrames)
+	return C.int(h.enc.Stats().Dropped + h.SenderStats().DroppedVideo)
 }
 
 func (h *teleportOutput) outputLoop() {
