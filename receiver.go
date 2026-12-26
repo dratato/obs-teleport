@@ -42,31 +42,34 @@ const (
 	logLevelWarning = 200
 	logLevelInfo    = 300
 
-	defaultMaxVideoPackets   = 32
-	defaultMaxAudioPackets   = 64
-	defaultMaxQueueBytes     = 128 * 1024 * 1024
-	defaultMaxQueueDuration  = 500 * time.Millisecond
-	defaultTargetRecoveryDur = 150 * time.Millisecond
-	defaultAVSyncWait        = 250 * time.Millisecond
-	defaultHeadDecodeTimeout = 250 * time.Millisecond
-	defaultMaxTimestampJump  = 2 * time.Second
-	defaultMaxPacketSize     = 64 * 1024 * 1024
-	defaultMaxPoolBufferSize = 32 * 1024 * 1024
-	defaultLogInterval       = 2 * time.Second
-	minQueueKeepPackets      = 2
+	defaultMaxVideoPackets        = 32
+	defaultMaxAudioPackets        = 64
+	defaultMaxQueueBytes          = 128 * 1024 * 1024
+	defaultMaxQueueDuration       = 500 * time.Millisecond
+	defaultTargetRecoveryDur      = 150 * time.Millisecond
+	defaultAVSyncWait             = 250 * time.Millisecond
+	defaultHeadDecodeTimeout      = 250 * time.Millisecond
+	defaultMaxTimestampJump       = 2 * time.Second
+	defaultTimestampResetCooldown = 2 * time.Second
+	defaultForwardEpochMargin     = 500 * time.Millisecond
+	defaultMaxPacketSize          = 64 * 1024 * 1024
+	defaultMaxPoolBufferSize      = 32 * 1024 * 1024
+	defaultLogInterval            = 2 * time.Second
+	minQueueKeepPackets           = 2
 )
 
 type receiverConfig struct {
-	Workers           int
-	MaxVideoPackets   int
-	MaxAudioPackets   int
-	MaxQueueBytes     int64
-	MaxQueueDuration  time.Duration
-	TargetRecoveryDur time.Duration
-	AVSyncWait        time.Duration
-	HeadDecodeTimeout time.Duration
-	MaxTimestampJump  time.Duration
-	LogInterval       time.Duration
+	Workers                int
+	MaxVideoPackets        int
+	MaxAudioPackets        int
+	MaxQueueBytes          int64
+	MaxQueueDuration       time.Duration
+	TargetRecoveryDur      time.Duration
+	AVSyncWait             time.Duration
+	HeadDecodeTimeout      time.Duration
+	MaxTimestampJump       time.Duration
+	TimestampResetCooldown time.Duration
+	LogInterval            time.Duration
 }
 
 func defaultReceiverConfig() receiverConfig {
@@ -78,16 +81,17 @@ func defaultReceiverConfig() receiverConfig {
 		workers = 4
 	}
 	return receiverConfig{
-		Workers:           workers,
-		MaxVideoPackets:   defaultMaxVideoPackets,
-		MaxAudioPackets:   defaultMaxAudioPackets,
-		MaxQueueBytes:     defaultMaxQueueBytes,
-		MaxQueueDuration:  defaultMaxQueueDuration,
-		TargetRecoveryDur: defaultTargetRecoveryDur,
-		AVSyncWait:        defaultAVSyncWait,
-		HeadDecodeTimeout: defaultHeadDecodeTimeout,
-		MaxTimestampJump:  defaultMaxTimestampJump,
-		LogInterval:       defaultLogInterval,
+		Workers:                workers,
+		MaxVideoPackets:        defaultMaxVideoPackets,
+		MaxAudioPackets:        defaultMaxAudioPackets,
+		MaxQueueBytes:          defaultMaxQueueBytes,
+		MaxQueueDuration:       defaultMaxQueueDuration,
+		TargetRecoveryDur:      defaultTargetRecoveryDur,
+		AVSyncWait:             defaultAVSyncWait,
+		HeadDecodeTimeout:      defaultHeadDecodeTimeout,
+		MaxTimestampJump:       defaultMaxTimestampJump,
+		TimestampResetCooldown: defaultTimestampResetCooldown,
+		LogInterval:            defaultLogInterval,
 	}
 }
 
@@ -148,16 +152,28 @@ type receiver struct {
 	lastDeliveredTS uint64
 	hasDelivered    bool
 
-	overloadActive     bool
-	overloadStart      time.Time
-	overloadPeakSpan   time.Duration
-	overloadPeakBytes  int64
-	overloadPeakDepth  int
-	overloadDropsVideo uint64
-	overloadDropsAudio uint64
-	lastWarnTime       time.Time
-	lastDecodeErrTime  time.Time
-	suppressedDecErrs  uint64
+	overloadActive       bool
+	overloadStart        time.Time
+	overloadPeakSpan     time.Duration
+	overloadPeakBytes    int64
+	overloadPeakDepth    int
+	overloadDropsVideo   uint64
+	overloadDropsAudio   uint64
+	lastWarnTime         time.Time
+	lastRecoveryLogTime  time.Time
+	suppressedRecoveries uint64
+	aggRecDuration       time.Duration
+	aggRecPeakSpan       time.Duration
+	aggRecPeakBytes      int64
+	aggRecPeakDepth      int
+	aggRecDropsVideo     uint64
+	aggRecDropsAudio     uint64
+	lastTSResetTime      time.Time
+	suppressedTSResets   uint64
+	epochFloorTS         uint64
+	hasEpochFloor        bool
+	lastDecodeErrTime    time.Time
+	suppressedDecErrs    uint64
 
 	wakeMu    sync.Mutex
 	wakeTimer *time.Timer
@@ -189,6 +205,9 @@ func newReceiver(cfg receiverConfig, pool *Pool, newDecoder func() receiverDecod
 	}
 	if cfg.MaxTimestampJump <= 0 {
 		cfg.MaxTimestampJump = defaultMaxTimestampJump
+	}
+	if cfg.TimestampResetCooldown <= 0 {
+		cfg.TimestampResetCooldown = defaultTimestampResetCooldown
 	}
 	if cfg.LogInterval <= 0 {
 		cfg.LogInterval = defaultLogInterval
@@ -259,6 +278,9 @@ func (r *receiver) Reset(audioAndVideo bool, countReconnect bool) {
 	r.offset = 0
 	r.lastDeliveredTS = 0
 	r.hasDelivered = false
+	r.hasEpochFloor = false
+	r.epochFloorTS = 0
+	r.lastTSResetTime = time.Time{}
 	r.resetPending = true
 	if countReconnect {
 		r.stats.Reconnects++
@@ -310,17 +332,55 @@ func (r *receiver) Enqueue(p *Packet) {
 		r.stats.ReceivedVideo++
 	}
 
-	// Detect large sender timestamp jumps (e.g. sender restart without TCP close).
+	// Expire stale-packet floor after cooldown so a genuine future sender restart to 0 still resets cleanly.
+	if r.hasEpochFloor && !r.lastTSResetTime.IsZero() && now.Sub(r.lastTSResetTime) >= r.cfg.TimestampResetCooldown {
+		r.hasEpochFloor = false
+		r.epochFloorTS = 0
+	}
+
+	// Drop delayed pre-jump packets during cooldown to avoid reset storms after a sender stall.
+	if r.hasEpochFloor && p.Header.Timestamp < r.epochFloorTS {
+		r.recordDropLocked(p, now)
+		r.mu.Unlock()
+		p.releaseBuffers(r.pool)
+		return
+	}
+
+	// Detect large sender timestamp jumps (e.g. sender restart or stall recovery without TCP close).
 	if r.hasDelivered && r.isTimestampJumpLocked(p.Header.Timestamp) {
+		isForward := p.Header.Timestamp > r.lastDeliveredTS
 		toRelease = r.clearQueueLocked()
 		r.isStart = true
 		r.offset = 0
 		r.hasDelivered = false
+		if isForward {
+			margin := uint64(defaultForwardEpochMargin)
+			if p.Header.Timestamp > margin {
+				r.epochFloorTS = p.Header.Timestamp - margin
+			} else {
+				r.epochFloorTS = 0
+			}
+			r.hasEpochFloor = true
+		} else {
+			r.hasEpochFloor = false
+			r.epochFloorTS = 0
+		}
 		r.lastDeliveredTS = 0
 		r.resetPending = true
 		r.stats.TimestampResets++
-		logLevel = logLevelInfo
-		logMsg = "timestamp discontinuity detected, resetting stream alignment"
+		if r.lastTSResetTime.IsZero() || now.Sub(r.lastTSResetTime) >= r.cfg.LogInterval {
+			suppressed := r.suppressedTSResets
+			r.suppressedTSResets = 0
+			logLevel = logLevelInfo
+			if suppressed > 0 {
+				logMsg = fmt.Sprintf("timestamp discontinuity detected, resetting stream alignment (suppressed %d similar resets)", suppressed)
+			} else {
+				logMsg = "timestamp discontinuity detected, resetting stream alignment"
+			}
+		} else {
+			r.suppressedTSResets++
+		}
+		r.lastTSResetTime = now
 	} else if r.hasDelivered && p.Header.Timestamp < r.offset {
 		// Drop stale packet predating the current timeline offset to avoid uint64 underflow.
 		r.recordDropLocked(p, now)
@@ -632,19 +692,62 @@ func (r *receiver) finishOverloadLocked(now time.Time, reason string) string {
 		return ""
 	}
 	r.stats.QueueRecoveries++
-	msg := fmt.Sprintf(
-		"receiver queue recovered (%s): duration=%s peak_span=%s peak_depth=%d peak_bytes=%d dropped_video=%d dropped_audio=%d",
-		reason, now.Sub(r.overloadStart).Truncate(time.Millisecond),
-		r.overloadPeakSpan, r.overloadPeakDepth, r.overloadPeakBytes,
-		r.overloadDropsVideo, r.overloadDropsAudio,
-	)
+	dur := now.Sub(r.overloadStart)
+	if dur < 0 {
+		dur = 0
+	}
+	r.suppressedRecoveries++
+	r.aggRecDuration += dur
+	if r.overloadPeakSpan > r.aggRecPeakSpan {
+		r.aggRecPeakSpan = r.overloadPeakSpan
+	}
+	if r.overloadPeakDepth > r.aggRecPeakDepth {
+		r.aggRecPeakDepth = r.overloadPeakDepth
+	}
+	if r.overloadPeakBytes > r.aggRecPeakBytes {
+		r.aggRecPeakBytes = r.overloadPeakBytes
+	}
+	r.aggRecDropsVideo += r.overloadDropsVideo
+	r.aggRecDropsAudio += r.overloadDropsAudio
+
 	r.overloadActive = false
 	r.overloadPeakSpan = 0
 	r.overloadPeakBytes = 0
 	r.overloadPeakDepth = 0
 	r.overloadDropsVideo = 0
 	r.overloadDropsAudio = 0
-	return msg
+
+	if reason != "reconnect" && !r.lastRecoveryLogTime.IsZero() && now.Sub(r.lastRecoveryLogTime) < r.cfg.LogInterval {
+		return ""
+	}
+
+	r.lastRecoveryLogTime = now
+	count := r.suppressedRecoveries
+	aggDur := r.aggRecDuration.Truncate(time.Millisecond)
+	peakSpan := r.aggRecPeakSpan
+	peakDepth := r.aggRecPeakDepth
+	peakBytes := r.aggRecPeakBytes
+	dropsVideo := r.aggRecDropsVideo
+	dropsAudio := r.aggRecDropsAudio
+
+	r.suppressedRecoveries = 0
+	r.aggRecDuration = 0
+	r.aggRecPeakSpan = 0
+	r.aggRecPeakBytes = 0
+	r.aggRecPeakDepth = 0
+	r.aggRecDropsVideo = 0
+	r.aggRecDropsAudio = 0
+
+	if count > 1 {
+		return fmt.Sprintf(
+			"receiver queue recovered (%s): recoveries=%d duration=%s peak_span=%s peak_depth=%d peak_bytes=%d dropped_video=%d dropped_audio=%d",
+			reason, count, aggDur, peakSpan, peakDepth, peakBytes, dropsVideo, dropsAudio,
+		)
+	}
+	return fmt.Sprintf(
+		"receiver queue recovered (%s): duration=%s peak_span=%s peak_depth=%d peak_bytes=%d dropped_video=%d dropped_audio=%d",
+		reason, aggDur, peakSpan, peakDepth, peakBytes, dropsVideo, dropsAudio,
+	)
 }
 
 func (r *receiver) updatePeakStatsLocked() {

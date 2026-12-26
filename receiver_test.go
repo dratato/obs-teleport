@@ -763,3 +763,119 @@ func TestReceiverLongRunNoResourceGrowth(t *testing.T) {
 	}
 }
 
+func TestReceiverForwardJumpDropsDelayedStalePackets(t *testing.T) {
+	clock := newFakeClock()
+	cfg := defaultReceiverConfig()
+	cfg.MaxTimestampJump = 2 * time.Second
+	cfg.TimestampResetCooldown = 2 * time.Second
+	cfg.LogInterval = 2 * time.Second
+	pool := NewBoundedPool(10, defaultMaxPoolBufferSize)
+
+	var mu sync.Mutex
+	var deliveredTS []uint64
+	rx := newReceiver(
+		cfg,
+		pool,
+		func() receiverDecoder { return &fakeDecoder{} },
+		func(p *Packet) {
+			mu.Lock()
+			deliveredTS = append(deliveredTS, p.Header.Timestamp)
+			mu.Unlock()
+		},
+		func() {},
+		nil,
+	)
+	rx.nowFn = clock.Now
+	rx.Reset(false, true)
+	rx.Start()
+	defer rx.Stop()
+
+	base := uint64(10 * time.Second)
+	rx.Enqueue(makeVideoPacket(base, 512, 1024))
+	rx.Enqueue(makeVideoPacket(base+uint64(16*time.Millisecond), 512, 1024))
+	waitForCondition(t, time.Second, func() bool {
+		return rx.Stats().DeliveredVideo == 2
+	}, "initial frames delivered")
+
+	// Forward jump (+3s) followed immediately by delayed stale packets from before the stall.
+	jumpTS := base + uint64(3*time.Second)
+	rx.Enqueue(makeVideoPacket(jumpTS, 512, 1024))
+	for i := 0; i < 5; i++ {
+		rx.Enqueue(makeAudioPacket(base+uint64(time.Duration(i+2)*20*time.Millisecond), 256))
+	}
+	rx.Enqueue(makeVideoPacket(jumpTS+uint64(16*time.Millisecond), 512, 1024))
+
+	waitForCondition(t, time.Second, func() bool {
+		return rx.Stats().DeliveredVideo == 4
+	}, "post-jump frames delivered")
+
+	if resets := rx.Stats().TimestampResets; resets != 1 {
+		t.Fatalf("expected exactly 1 timestamp reset during stall recovery, got %d", resets)
+	}
+	if rx.Stats().DroppedAudio != 5 {
+		t.Fatalf("expected 5 stale pre-jump audio packets dropped, got %d", rx.Stats().DroppedAudio)
+	}
+
+	// After cooldown expires, a genuine backward sender restart must still reset cleanly.
+	clock.Advance(3 * time.Second)
+	rx.Enqueue(makeVideoPacket(uint64(100*time.Millisecond), 512, 1024))
+	waitForCondition(t, time.Second, func() bool {
+		return rx.Stats().DeliveredVideo == 5 && rx.Stats().TimestampResets == 2
+	}, "backward restart after cooldown")
+}
+
+func TestReceiverRecoveryLogsRateLimited(t *testing.T) {
+	clock := newFakeClock()
+	cfg := defaultReceiverConfig()
+	cfg.LogInterval = 2 * time.Second
+	pool := NewBoundedPool(10, defaultMaxPoolBufferSize)
+
+	var mu sync.Mutex
+	var recoveryLogs []string
+	rx := newReceiver(
+		cfg,
+		pool,
+		func() receiverDecoder { return &fakeDecoder{} },
+		func(p *Packet) {},
+		func() {},
+		func(level int, msg string) {
+			if level == logLevelInfo {
+				mu.Lock()
+				recoveryLogs = append(recoveryLogs, msg)
+				mu.Unlock()
+			}
+		},
+	)
+	rx.nowFn = clock.Now
+	rx.Reset(false, true)
+	rx.Start()
+	defer rx.Stop()
+
+	for cycle := 0; cycle < 5; cycle++ {
+		rx.mu.Lock()
+		rx.overloadActive = true
+		rx.overloadStart = clock.Now()
+		rx.overloadPeakSpan = 600 * time.Millisecond
+		rx.overloadPeakDepth = 20
+		rx.overloadPeakBytes = 1024
+		rx.overloadDropsVideo = 2
+		msg := rx.finishOverloadLocked(clock.Now().Add(50*time.Millisecond), "normal")
+		rx.mu.Unlock()
+		if msg != "" {
+			mu.Lock()
+			recoveryLogs = append(recoveryLogs, msg)
+			mu.Unlock()
+		}
+		clock.Advance(100 * time.Millisecond)
+	}
+
+	if rx.Stats().QueueRecoveries != 5 {
+		t.Fatalf("expected 5 recoveries counted, got %d", rx.Stats().QueueRecoveries)
+	}
+	mu.Lock()
+	count := len(recoveryLogs)
+	mu.Unlock()
+	if count != 1 {
+		t.Fatalf("expected 1 rate-limited recovery log in 500ms window, got %d", count)
+	}
+}
