@@ -25,12 +25,20 @@ import (
 )
 
 type Pool struct {
-	c chan any
+	c      chan any
+	maxCap int
 }
 
 func NewPool(max int) *Pool {
 	return &Pool{
 		c: make(chan any, max),
+	}
+}
+
+func NewBoundedPool(max int, maxCap int) *Pool {
+	return &Pool{
+		c:      make(chan any, max),
+		maxCap: maxCap,
 	}
 }
 
@@ -44,9 +52,16 @@ func (p *Pool) Get() (x any) {
 }
 
 func (p *Pool) Put(x any) {
-	x.(*bytes.Buffer).Reset()
+	b, ok := x.(*bytes.Buffer)
+	if !ok || b == nil {
+		return
+	}
+	b.Reset()
+	if p.maxCap > 0 && b.Cap() > p.maxCap {
+		return
+	}
 	select {
-	case p.c <- x:
+	case p.c <- b:
 	default:
 	}
 }

@@ -31,7 +31,6 @@ package main
 //
 import "C"
 import (
-	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -41,7 +40,6 @@ import (
 	"net"
 	"os"
 	"runtime/cgo"
-	"slices"
 	"sort"
 	"strconv"
 	"sync"
@@ -58,17 +56,13 @@ type teleportSource struct {
 	sync.Mutex
 	sync.WaitGroup
 	Discoverer
-	done            chan any
-	services        map[string]Peer
-	source          *C.obs_source_t
-	queueLock       sync.Mutex
-	queue           []*Packet
-	frame           *C.struct_obs_source_frame2
-	audio           *C.struct_obs_source_audio
-	isStart         bool
-	isAudioAndVideo bool
-	offset          uint64
-	pool            *Pool
+	done     chan any
+	services map[string]Peer
+	source   *C.obs_source_t
+	frame    *C.struct_obs_source_frame2
+	audio    *C.struct_obs_source_audio
+	pool     *Pool
+	rx       *receiver
 }
 
 var (
@@ -91,14 +85,25 @@ func source_get_name(type_data C.uintptr_t) *C.char {
 
 //export source_create
 func source_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
+	pool := NewBoundedPool(10, defaultMaxPoolBufferSize)
 	h := &teleportSource{
 		done:     make(chan any),
 		services: map[string]Peer{},
 		source:   source,
 		frame:    (*C.struct_obs_source_frame2)(C.bzalloc(C.sizeof_struct_obs_source_frame2)),
 		audio:    (*C.struct_obs_source_audio)(C.bzalloc(C.sizeof_struct_obs_source_audio)),
-		pool:     NewPool(10),
+		pool:     pool,
 	}
+
+	h.rx = newReceiver(
+		defaultReceiverConfig(),
+		pool,
+		func() receiverDecoder { return newTJDecoder() },
+		h.deliverPacket,
+		h.resetAudioOutput,
+		func(level int, msg string) { blog(C.int(level), msg) },
+	)
+	h.rx.Start()
 
 	h.Add(1)
 	go h.sourceLoop()
@@ -112,6 +117,8 @@ func source_destroy(data C.uintptr_t) {
 
 	h.done <- nil
 	h.Wait()
+
+	h.rx.Stop()
 
 	close(h.done)
 
@@ -221,6 +228,8 @@ func source_update(data C.uintptr_t, settings *C.obs_data_t) {
 	h.done <- nil
 	h.Wait()
 
+	h.rx.Reset(false, false)
+
 	h.Add(1)
 	go h.sourceLoop()
 }
@@ -232,168 +241,102 @@ func source_activate(data C.uintptr_t) {
 	C.obs_source_output_video2(h.source, nil)
 }
 
-func (t *teleportSource) newPacket(p *Packet) {
-	t.queueLock.Lock()
+func (t *teleportSource) resetAudioOutput() {
+	t.audio.timestamp = math.MaxUint64
+	t.audio.samples_per_sec = 48000
+	t.audio.speakers = 2
+	t.audio.format = C.AUDIO_FORMAT_FLOAT
+	t.audio.frames = 0
 
-	t.queue = append(t.queue, p)
+	C.obs_source_output_audio(t.source, t.audio)
+}
 
-	sort.Slice(t.queue, func(i, j int) bool {
-		return t.queue[i].Header.Timestamp < t.queue[j].Header.Timestamp
-	})
+func (t *teleportSource) deliverPacket(p *Packet) {
+	if p.IsAudio {
+		if len(p.Buffer) == 0 || p.WaveHeader.Frames <= 0 {
+			return
+		}
+		t.audio.timestamp = C.uint64_t(p.relTimestamp)
+		t.audio.samples_per_sec = C.uint(p.WaveHeader.SampleRate)
+		t.audio.speakers = uint32(p.WaveHeader.Speakers)
+		t.audio.format = uint32(p.WaveHeader.Format)
+		t.audio.frames = C.uint(p.WaveHeader.Frames)
+		t.audio.data[0] = (*C.uint8_t)(unsafe.Pointer(&p.Buffer[0]))
 
-	queueSize := time.Duration(t.queue[len(t.queue)-1].Header.Timestamp - t.queue[0].Header.Timestamp)
+		C.obs_source_output_audio(t.source, t.audio)
 
-	if queueSize > 5*time.Second {
-		blog(C.LOG_WARNING, "decode queue exceeded: "+queueSize.String())
+		t.audio.data[0] = nil
+		return
 	}
 
-	t.queueLock.Unlock()
-
-	t.Add(1)
-	go func(p *Packet) {
-		defer t.Done()
-
-		defer func() {
-			if r, ok := recover().(error); ok {
-				blog(C.LOG_ERROR, "jpeg corrupt, discarding.. "+r.Error())
-
-				t.queueLock.Lock()
-				defer t.queueLock.Unlock()
-
-				for i, packet := range t.queue {
-					if p == packet {
-						t.queue = slices.Delete(t.queue, i, i+1)
-						break
-					}
-				}
-			}
-		}()
-
-		if !p.IsAudio {
-			p.FromJPEG(t.pool)
+	switch img := p.Image.(type) {
+	case *image.YCbCr:
+		if len(img.Y) == 0 || len(img.Cb) == 0 || len(img.Cr) == 0 {
+			return
 		}
 
-		t.queueLock.Lock()
-		defer t.queueLock.Unlock()
+		t.frame.linesize[0] = C.uint(img.YStride)
+		t.frame.linesize[1] = C.uint(img.CStride)
+		t.frame.linesize[2] = C.uint(img.CStride)
+		t.frame.data[0] = (*C.uint8_t)(unsafe.Pointer(&img.Y[0]))
+		t.frame.data[1] = (*C.uint8_t)(unsafe.Pointer(&img.Cb[0]))
+		t.frame.data[2] = (*C.uint8_t)(unsafe.Pointer(&img.Cr[0]))
 
-		p.DoneProcessing = true
-
-		for len(t.queue) > 0 && t.queue[0].DoneProcessing {
-			p = t.queue[0]
-
-			if t.isAudioAndVideo {
-				hasAudioAndVideo := false
-				for _, n := range t.queue[1:] {
-					if n.IsAudio != p.IsAudio {
-						hasAudioAndVideo = true
-						break
-					}
-				}
-				if !hasAudioAndVideo {
-					return
-				}
-			}
-
-			if t.isStart {
-				for i := len(t.queue) - 1; i >= 0; i-- {
-					if t.queue[i].IsAudio != t.queue[len(t.queue)-1].IsAudio {
-						t.queue = t.queue[i:]
-						break
-					}
-				}
-				t.isStart = false
-				t.offset = t.queue[0].Header.Timestamp
-				continue
-			}
-
-			if p.IsAudio {
-				t.audio.timestamp = C.uint64_t(p.Header.Timestamp - t.offset)
-				t.audio.samples_per_sec = C.uint(p.WaveHeader.SampleRate)
-				t.audio.speakers = uint32(p.WaveHeader.Speakers)
-				t.audio.format = uint32(p.WaveHeader.Format)
-				t.audio.frames = C.uint(p.WaveHeader.Frames)
-				t.audio.data[0] = (*C.uint8_t)(unsafe.Pointer(&p.Buffer[0]))
-
-				C.obs_source_output_audio(t.source, t.audio)
-
-				t.audio.data[0] = nil
-			} else {
-				switch p.Image.(type) {
-				case *image.YCbCr:
-					img := p.Image.(*image.YCbCr)
-
-					t.frame.linesize[0] = C.uint(img.YStride)
-					t.frame.linesize[1] = C.uint(img.CStride)
-					t.frame.linesize[2] = C.uint(img.CStride)
-					t.frame.data[0] = (*C.uint8_t)(unsafe.Pointer(&img.Y[0]))
-					t.frame.data[1] = (*C.uint8_t)(unsafe.Pointer(&img.Cb[0]))
-					t.frame.data[2] = (*C.uint8_t)(unsafe.Pointer(&img.Cr[0]))
-
-					switch img.SubsampleRatio {
-					case image.YCbCrSubsampleRatio444:
-						t.frame.format = C.VIDEO_FORMAT_I444
-					case image.YCbCrSubsampleRatio422:
-						t.frame.format = C.VIDEO_FORMAT_I422
-					default:
-						t.frame.format = C.VIDEO_FORMAT_I420
-					}
-
-					if p.ImageHeader.ColorRangeMin == [3]float32{0, 0, 0} && p.ImageHeader.ColorRangeMax == [3]float32{1, 1, 1} {
-						t.frame._range = C.VIDEO_RANGE_FULL
-					} else {
-						t.frame._range = C.VIDEO_RANGE_PARTIAL
-					}
-
-					t.frame.width = C.uint(p.Image.Bounds().Dx())
-					t.frame.height = C.uint(p.Image.Bounds().Dy())
-					t.frame.timestamp = C.uint64_t(p.Header.Timestamp - t.offset)
-
-					copy(unsafe.Slice((*float32)(&t.frame.color_matrix[0]), 16), p.ImageHeader.ColorMatrix[:])
-					copy(unsafe.Slice((*float32)(&t.frame.color_range_min[0]), 3), p.ImageHeader.ColorRangeMin[:])
-					copy(unsafe.Slice((*float32)(&t.frame.color_range_max[0]), 3), p.ImageHeader.ColorRangeMax[:])
-
-					C.obs_source_output_video2(t.source, t.frame)
-
-					t.pool.Put(bytes.NewBuffer(img.Y))
-
-					t.frame.data[0] = nil
-					t.frame.data[1] = nil
-					t.frame.data[2] = nil
-				case *image.RGBA:
-					img := p.Image.(*image.RGBA)
-
-					t.frame.linesize[0] = C.uint(img.Stride)
-					t.frame.data[0] = (*C.uint8_t)(unsafe.Pointer(&img.Pix[0]))
-					t.frame.format = C.VIDEO_FORMAT_BGR3
-
-					if p.ImageHeader.ColorRangeMin == [3]float32{0, 0, 0} && p.ImageHeader.ColorRangeMax == [3]float32{1, 1, 1} {
-						t.frame._range = C.VIDEO_RANGE_FULL
-					} else {
-						t.frame._range = C.VIDEO_RANGE_PARTIAL
-					}
-
-					t.frame.width = C.uint(p.Image.Bounds().Dx())
-					t.frame.height = C.uint(p.Image.Bounds().Dy())
-					t.frame.timestamp = C.uint64_t(p.Header.Timestamp - t.offset)
-
-					copy(unsafe.Slice((*float32)(&t.frame.color_matrix[0]), 16), p.ImageHeader.ColorMatrix[:])
-					copy(unsafe.Slice((*float32)(&t.frame.color_range_min[0]), 3), p.ImageHeader.ColorRangeMin[:])
-					copy(unsafe.Slice((*float32)(&t.frame.color_range_max[0]), 3), p.ImageHeader.ColorRangeMax[:])
-
-					C.obs_source_output_video2(t.source, t.frame)
-
-					t.pool.Put(bytes.NewBuffer(img.Pix))
-
-					t.frame.data[0] = nil
-				default:
-					panic(errors.New("invalid video format"))
-				}
-			}
-
-			t.queue[0] = nil
-			t.queue = t.queue[1:]
+		switch img.SubsampleRatio {
+		case image.YCbCrSubsampleRatio444:
+			t.frame.format = C.VIDEO_FORMAT_I444
+		case image.YCbCrSubsampleRatio422:
+			t.frame.format = C.VIDEO_FORMAT_I422
+		default:
+			t.frame.format = C.VIDEO_FORMAT_I420
 		}
-	}(p)
+
+		if p.ImageHeader.ColorRangeMin == [3]float32{0, 0, 0} && p.ImageHeader.ColorRangeMax == [3]float32{1, 1, 1} {
+			t.frame._range = C.VIDEO_RANGE_FULL
+		} else {
+			t.frame._range = C.VIDEO_RANGE_PARTIAL
+		}
+
+		t.frame.width = C.uint(img.Bounds().Dx())
+		t.frame.height = C.uint(img.Bounds().Dy())
+		t.frame.timestamp = C.uint64_t(p.relTimestamp)
+
+		copy(unsafe.Slice((*float32)(&t.frame.color_matrix[0]), 16), p.ImageHeader.ColorMatrix[:])
+		copy(unsafe.Slice((*float32)(&t.frame.color_range_min[0]), 3), p.ImageHeader.ColorRangeMin[:])
+		copy(unsafe.Slice((*float32)(&t.frame.color_range_max[0]), 3), p.ImageHeader.ColorRangeMax[:])
+
+		C.obs_source_output_video2(t.source, t.frame)
+
+		t.frame.data[0] = nil
+		t.frame.data[1] = nil
+		t.frame.data[2] = nil
+	case *image.RGBA:
+		if len(img.Pix) == 0 {
+			return
+		}
+
+		t.frame.linesize[0] = C.uint(img.Stride)
+		t.frame.data[0] = (*C.uint8_t)(unsafe.Pointer(&img.Pix[0]))
+		t.frame.format = C.VIDEO_FORMAT_BGR3
+
+		if p.ImageHeader.ColorRangeMin == [3]float32{0, 0, 0} && p.ImageHeader.ColorRangeMax == [3]float32{1, 1, 1} {
+			t.frame._range = C.VIDEO_RANGE_FULL
+		} else {
+			t.frame._range = C.VIDEO_RANGE_PARTIAL
+		}
+
+		t.frame.width = C.uint(img.Bounds().Dx())
+		t.frame.height = C.uint(img.Bounds().Dy())
+		t.frame.timestamp = C.uint64_t(p.relTimestamp)
+
+		copy(unsafe.Slice((*float32)(&t.frame.color_matrix[0]), 16), p.ImageHeader.ColorMatrix[:])
+		copy(unsafe.Slice((*float32)(&t.frame.color_range_min[0]), 3), p.ImageHeader.ColorRangeMin[:])
+		copy(unsafe.Slice((*float32)(&t.frame.color_range_max[0]), 3), p.ImageHeader.ColorRangeMax[:])
+
+		C.obs_source_output_video2(t.source, t.frame)
+
+		t.frame.data[0] = nil
+	}
 }
 
 func (h *teleportSource) sourceLoop() {
@@ -435,7 +378,11 @@ func (h *teleportSource) sourceLoop() {
 			if r, ok := recover().(error); ok {
 				blog(C.LOG_ERROR, "stream corrupt, re-trying.. "+r.Error())
 
-				time.Sleep(time.Second)
+				select {
+				case <-dial:
+					return
+				case <-time.After(time.Second):
+				}
 
 				h.Add(1)
 				go run()
@@ -515,17 +462,7 @@ func (h *teleportSource) sourceLoop() {
 				blog(C.LOG_WARNING, "version mismatch: "+versionStr+" != "+version)
 			}
 
-			h.audio.timestamp = math.MaxUint64
-			h.audio.samples_per_sec = 48000
-			h.audio.speakers = 2
-			h.audio.format = C.AUDIO_FORMAT_FLOAT
-			h.audio.frames = 0
-
-			C.obs_source_output_audio(h.source, h.audio)
-
-			h.isStart = true
-			h.queue = nil
-			h.isAudioAndVideo = audioAndVideo
+			h.rx.Reset(audioAndVideo, true)
 
 			for {
 				p := &Packet{}
@@ -534,21 +471,32 @@ func (h *teleportSource) sourceLoop() {
 				if err != nil {
 					break
 				}
+				invalid := false
 				switch p.Header.Type {
 				case [4]byte{'J', 'P', 'E', 'G'}:
 					err = binary.Read(c, binary.LittleEndian, &p.ImageHeader)
 					if err != nil {
-						break
+						invalid = true
 					}
 				case [4]byte{'W', 'A', 'V', 'E'}:
 					err = binary.Read(c, binary.LittleEndian, &p.WaveHeader)
 					if err != nil {
-						break
+						invalid = true
 					}
 					p.IsAudio = true
 				case [4]byte{'A', 'N', 'J', 'A'}:
-					fallthrough
+					invalid = true
 				default:
+					invalid = true
+				}
+				if invalid {
+					if err == nil {
+						blog(C.LOG_WARNING, "invalid packet header type, reconnecting")
+					}
+					break
+				}
+				if p.Header.Size < 0 || p.Header.Size > defaultMaxPacketSize {
+					blog(C.LOG_ERROR, "invalid packet size: "+strconv.Itoa(int(p.Header.Size)))
 					break
 				}
 
@@ -559,8 +507,9 @@ func (h *teleportSource) sourceLoop() {
 					break
 				}
 
-				h.newPacket(p)
+				h.rx.Enqueue(p)
 			}
+			h.rx.Reset(false, false)
 		}
 	}
 

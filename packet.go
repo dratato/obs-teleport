@@ -33,9 +33,16 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"image"
 	"runtime"
+	"time"
 	"unsafe"
+)
+
+const (
+	maxJPEGDimension     = 16384
+	maxDecodedFrameBytes = 128 * 1024 * 1024
 )
 
 type Packet struct {
@@ -48,6 +55,179 @@ type Packet struct {
 	Quality        int
 	Image          image.Image
 	ImageBuffer    *bytes.Buffer
+
+	state           packetState
+	gen             uint64
+	enqueuedAt      time.Time
+	decodeStartedAt time.Time
+	compressedBytes int64
+	decodedBytes    int64
+	relTimestamp    uint64
+}
+
+func (p *Packet) releaseBuffers(pool *Pool) {
+	if p == nil {
+		return
+	}
+	if p.ImageBuffer != nil && pool != nil {
+		pool.Put(p.ImageBuffer)
+	}
+	p.ImageBuffer = nil
+	p.Image = nil
+	p.Buffer = nil
+	p.compressedBytes = 0
+	p.decodedBytes = 0
+}
+
+type tjDecoder struct {
+	ctx C.tjhandle
+}
+
+func newTJDecoder() *tjDecoder {
+	return &tjDecoder{}
+}
+
+func (d *tjDecoder) ensureHandle() error {
+	if d.ctx != nil {
+		return nil
+	}
+	ctx := C.tj3_init(C.TJINIT_DECOMPRESS)
+	if ctx == nil {
+		return errors.New("tj3Init failed")
+	}
+	d.ctx = ctx
+	return nil
+}
+
+func (d *tjDecoder) Close() {
+	if d.ctx != nil {
+		C.tj3Destroy(d.ctx)
+		d.ctx = nil
+	}
+}
+
+func (d *tjDecoder) reset() {
+	d.Close()
+}
+
+func (d *tjDecoder) Decode(p *Packet, pool *Pool) (int64, error) {
+	if p == nil || len(p.Buffer) == 0 {
+		return 0, errors.New("empty jpeg buffer")
+	}
+	if err := d.ensureHandle(); err != nil {
+		return 0, err
+	}
+
+	if C.tj3DecompressHeader(d.ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer))) != 0 {
+		msg := C.GoString(C.tj3GetErrorStr(d.ctx))
+		d.reset()
+		return 0, fmt.Errorf("jpeg header decode failed: %s", msg)
+	}
+
+	width := int(C.tj3Get(d.ctx, C.TJPARAM_JPEGWIDTH))
+	height := int(C.tj3Get(d.ctx, C.TJPARAM_JPEGHEIGHT))
+	subsampling := C.tj3Get(d.ctx, C.TJPARAM_SUBSAMP)
+	cs := C.tj3Get(d.ctx, C.TJPARAM_COLORSPACE)
+
+	if width <= 0 || height <= 0 || width > maxJPEGDimension || height > maxJPEGDimension {
+		d.reset()
+		return 0, fmt.Errorf("invalid jpeg dimensions: %dx%d", width, height)
+	}
+
+	rectangle := image.Rectangle{
+		Max: image.Point{
+			X: width,
+			Y: height,
+		},
+	}
+
+	b := pool.Get().(*bytes.Buffer)
+	releaseOnErr := func() {
+		p.Image = nil
+		p.ImageBuffer = nil
+		pool.Put(b)
+	}
+
+	switch cs {
+	case C.TJCS_YCbCr:
+		var ratio image.YCbCrSubsampleRatio
+		switch subsampling {
+		case C.TJSAMP_420:
+			ratio = image.YCbCrSubsampleRatio420
+		case C.TJSAMP_422:
+			ratio = image.YCbCrSubsampleRatio422
+		case C.TJSAMP_444:
+			ratio = image.YCbCrSubsampleRatio444
+		default:
+			releaseOnErr()
+			return 0, errors.New("invalid subsampling")
+		}
+
+		s := uint64(C.tj3YUVBufSize(C.int(width), 1, C.int(height), subsampling))
+		if s == 0 || s > maxDecodedFrameBytes {
+			releaseOnErr()
+			return 0, fmt.Errorf("invalid yuv buffer size: %d", s)
+		}
+
+		ySize := int(C.tj3YUVPlaneSize(0, C.int(width), 0, C.int(height), subsampling))
+		cbSize := int(C.tj3YUVPlaneSize(1, C.int(width), 0, C.int(height), subsampling))
+		crSize := int(C.tj3YUVPlaneSize(2, C.int(width), 0, C.int(height), subsampling))
+		yStride := int(C.tj3YUVPlaneWidth(0, C.int(width), subsampling))
+		cStride := int(C.tj3YUVPlaneWidth(1, C.int(width), subsampling))
+		if ySize <= 0 || cbSize <= 0 || crSize <= 0 || uint64(ySize)+uint64(cbSize)+uint64(crSize) > s {
+			releaseOnErr()
+			return 0, errors.New("invalid yuv plane sizes")
+		}
+
+		b.Grow(int(s))
+		buf := b.Bytes()[:int(s)]
+
+		if C.tj3DecompressToYUV8(d.ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer)), (*C.uchar)(&buf[0]), 1) != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(d.ctx))
+			d.reset()
+			releaseOnErr()
+			return 0, fmt.Errorf("jpeg yuv decode failed: %s", msg)
+		}
+
+		p.ImageBuffer = b
+		p.Image = &image.YCbCr{
+			Rect:           rectangle,
+			YStride:        yStride,
+			CStride:        cStride,
+			Y:              buf[:ySize],
+			Cb:             buf[ySize : ySize+cbSize],
+			Cr:             buf[ySize+cbSize : ySize+cbSize+crSize],
+			SubsampleRatio: ratio,
+		}
+		return int64(s), nil
+	case C.TJCS_RGB:
+		s := uint64(width) * uint64(height) * 3
+		if s == 0 || s > maxDecodedFrameBytes {
+			releaseOnErr()
+			return 0, fmt.Errorf("invalid rgb buffer size: %d", s)
+		}
+
+		b.Grow(int(s))
+		buf := b.Bytes()[:int(s)]
+
+		if C.tj3Decompress8(d.ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer)), (*C.uchar)(&buf[0]), 0, C.TJPF_RGB) != 0 {
+			msg := C.GoString(C.tj3GetErrorStr(d.ctx))
+			d.reset()
+			releaseOnErr()
+			return 0, fmt.Errorf("jpeg rgb decode failed: %s", msg)
+		}
+
+		p.ImageBuffer = b
+		p.Image = &image.RGBA{
+			Rect:   rectangle,
+			Stride: width * 3,
+			Pix:    buf,
+		}
+		return int64(s), nil
+	default:
+		releaseOnErr()
+		return 0, errors.New("invalid colorspace")
+	}
 }
 
 func (p *Packet) ToJPEG(pool *Pool) {
@@ -124,100 +304,14 @@ func (p *Packet) ToJPEG(pool *Pool) {
 }
 
 func (p *Packet) FromJPEG(pool *Pool) {
-	ctx := C.tj3_init(C.TJINIT_DECOMPRESS)
-	defer C.tj3Destroy(ctx)
+	d := newTJDecoder()
+	defer d.Close()
 
-	C.tj3DecompressHeader(ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer)))
-
-	width := int(C.tj3Get(ctx, C.TJPARAM_JPEGWIDTH))
-	height := int(C.tj3Get(ctx, C.TJPARAM_JPEGHEIGHT))
-	subsampling := C.tj3Get(ctx, C.TJPARAM_SUBSAMP)
-	cs := C.tj3Get(ctx, C.TJPARAM_COLORSPACE)
-
-	rectangle := image.Rectangle{
-		Max: image.Point{
-			X: width,
-			Y: height,
-		},
+	decodedBytes, err := d.Decode(p, pool)
+	if err != nil {
+		panic(err)
 	}
-
-	switch cs {
-	case C.TJCS_YCbCr:
-		s := C.tj3YUVBufSize(C.int(width), 1, C.int(height), subsampling)
-
-		b := pool.Get().(*bytes.Buffer)
-		b.Grow(int(s))
-
-		buf := b.Bytes()
-		buf = buf[:int(s)]
-
-		switch subsampling {
-		case C.TJSAMP_420:
-			Y := buf[:width*height]
-			Cb := buf[width*height : width*height+width*height/4]
-			Cr := buf[width*height+width*height/4:]
-
-			p.Image = &image.YCbCr{
-				Rect:           rectangle,
-				YStride:        width,
-				CStride:        width / 2,
-				Y:              Y,
-				Cb:             Cb,
-				Cr:             Cr,
-				SubsampleRatio: image.YCbCrSubsampleRatio420,
-			}
-		case C.TJSAMP_422:
-			Y := buf[:width*height]
-			Cb := buf[width*height : width*height+width*height/2]
-			Cr := buf[width*height+width*height/2:]
-
-			p.Image = &image.YCbCr{
-				Rect:           rectangle,
-				YStride:        width,
-				CStride:        width / 2,
-				Y:              Y,
-				Cb:             Cb,
-				Cr:             Cr,
-				SubsampleRatio: image.YCbCrSubsampleRatio422,
-			}
-		case C.TJSAMP_444:
-			Y := buf[:width*height]
-			Cb := buf[width*height : width*height*2]
-			Cr := buf[width*height*2:]
-
-			p.Image = &image.YCbCr{
-				Rect:           rectangle,
-				YStride:        width,
-				CStride:        width,
-				Y:              Y,
-				Cb:             Cb,
-				Cr:             Cr,
-				SubsampleRatio: image.YCbCrSubsampleRatio444,
-			}
-		default:
-			panic(errors.New("invalid subsampling"))
-		}
-
-		C.tj3DecompressToYUV8(ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer)), (*C.uchar)(&buf[0]), 1)
-	case C.TJCS_RGB:
-		s := width * height * 3
-
-		b := pool.Get().(*bytes.Buffer)
-		b.Grow(int(s))
-
-		buf := b.Bytes()
-		buf = buf[:int(s)]
-
-		p.Image = &image.RGBA{
-			Rect:   rectangle,
-			Stride: width * 3,
-			Pix:    buf,
-		}
-
-		C.tj3Decompress8(ctx, (*C.uchar)(&p.Buffer[0]), C.size_t(len(p.Buffer)), (*C.uchar)(&buf[0]), 0, C.TJCS_RGB)
-	default:
-		panic(errors.New("invalid colorspace"))
-	}
+	p.decodedBytes = decodedBytes
 }
 
 func (p *Packet) ToImage(w C.uint32_t, h C.uint32_t, format C.enum_video_format, data [C.MAX_AV_PLANES]*C.uint8_t) {
