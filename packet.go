@@ -23,10 +23,12 @@ package main
 //
 // #cgo LDFLAGS: -lturbojpeg
 //
+// #include <stdint.h>
 // #include <obs-module.h>
 // #include <turbojpeg.h>
 //
 // extern tjhandle tj3_init(int initType);
+// extern void nv12_to_i420_uv(const uint8_t *src, int src_stride, uint8_t *dst_cb, uint8_t *dst_cr, int chroma_width, int chroma_height);
 //
 import "C"
 import (
@@ -429,6 +431,47 @@ func (p *Packet) FromJPEG(pool *Pool) {
 	p.decodedBytes = decodedBytes
 }
 
+func (p *Packet) ToImageNV12(w, h int, srcY []byte, stride0 int, srcUV []byte, stride1 int) {
+	if p == nil || p.ImageBuffer == nil || w <= 0 || h <= 0 || stride0 < w {
+		return
+	}
+	cw := (w + 1) / 2
+	ch := (h + 1) / 2
+	if stride1 < cw*2 || len(srcY) < stride0*(h-1)+w || len(srcUV) < stride1*(ch-1)+cw*2 {
+		return
+	}
+	ySize := w * h
+	cSize := cw * ch
+	total := ySize + 2*cSize
+
+	p.ImageBuffer.Reset()
+	p.ImageBuffer.Grow(total)
+	buf := p.ImageBuffer.Bytes()[:total]
+	Y := buf[:ySize]
+	Cb := buf[ySize : ySize+cSize]
+	Cr := buf[ySize+cSize : total]
+
+	if stride0 == w {
+		copy(Y, srcY[:ySize])
+	} else {
+		for y := 0; y < h; y++ {
+			copy(Y[y*w:(y+1)*w], srcY[y*stride0:y*stride0+w])
+		}
+	}
+
+	C.nv12_to_i420_uv((*C.uint8_t)(&srcUV[0]), C.int(stride1), (*C.uint8_t)(&Cb[0]), (*C.uint8_t)(&Cr[0]), C.int(cw), C.int(ch))
+
+	p.Image = &image.YCbCr{
+		Rect:           image.Rect(0, 0, w, h),
+		YStride:        w,
+		CStride:        cw,
+		Y:              Y,
+		Cb:             Cb,
+		Cr:             Cr,
+		SubsampleRatio: image.YCbCrSubsampleRatio420,
+	}
+}
+
 func (p *Packet) ToImage(w C.uint32_t, h C.uint32_t, format C.enum_video_format, data [C.MAX_AV_PLANES]*C.uint8_t) {
 	width := int(w)
 	height := int(h)
@@ -442,29 +485,16 @@ func (p *Packet) ToImage(w C.uint32_t, h C.uint32_t, format C.enum_video_format,
 
 	switch format {
 	case C.VIDEO_FORMAT_NV12:
-		p.ImageBuffer.Grow(width * height * 3 / 2)
-
-		p.ImageBuffer.Write(unsafe.Slice((*byte)(data[0]), width*height))
-
-		Cb := p.ImageBuffer.Bytes()[width*height : width*height+width*height/4]
-		Cr := p.ImageBuffer.Bytes()[width*height+width*height/4 : width*height+width*height/2]
-
-		tmp := unsafe.Slice((*byte)(data[1]), width*height/2)
-
-		for i := 0; i < len(tmp)/2; i++ {
-			Cb[i] = tmp[2*i+0]
-			Cr[i] = tmp[2*i+1]
+		if data[0] == nil || data[1] == nil {
+			return
 		}
-
-		p.Image = &image.YCbCr{
-			Rect:           rectangle,
-			YStride:        width,
-			CStride:        width / 2,
-			Y:              p.ImageBuffer.Bytes(),
-			Cb:             Cb,
-			Cr:             Cr,
-			SubsampleRatio: image.YCbCrSubsampleRatio420,
-		}
+		cw := (width + 1) / 2
+		ch := (height + 1) / 2
+		p.ToImageNV12(
+			width, height,
+			unsafe.Slice((*byte)(data[0]), width*height), width,
+			unsafe.Slice((*byte)(data[1]), cw*2*ch), cw*2,
+		)
 	case C.VIDEO_FORMAT_I420:
 		p.ImageBuffer.Write(unsafe.Slice((*byte)(data[0]), width*height))
 		p.ImageBuffer.Write(unsafe.Slice((*byte)(data[1]), width*height/4))

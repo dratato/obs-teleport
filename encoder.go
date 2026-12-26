@@ -28,7 +28,7 @@ import (
 )
 
 const (
-	defaultMaxPendingEncodeFrames = 8
+	defaultMaxPendingEncodeFrames = 16
 	defaultMaxPendingEncodeBytes  = 64 * 1024 * 1024
 	defaultHeadEncodeTimeout      = 250 * time.Millisecond
 )
@@ -247,7 +247,7 @@ func (ep *encodePipeline) Enqueue(p *Packet) bool {
 		ep.stats.PeakQueueBytes = ep.queuedBytes
 	}
 
-	if ep.warnDrops > 0 && (ep.lastWarnTime.IsZero() || now.Sub(ep.lastWarnTime) >= ep.cfg.LogInterval) {
+	if ep.warnDrops >= 2 && (ep.lastWarnTime.IsZero() || now.Sub(ep.lastWarnTime) >= ep.cfg.LogInterval) {
 		ep.lastWarnTime = now
 		warnMsg = fmt.Sprintf("encoder queue overloaded: depth=%d bytes=%d dropped=%d", len(ep.queue), ep.queuedBytes, ep.warnDrops)
 		ep.warnDrops = 0
@@ -273,16 +273,35 @@ func (ep *encodePipeline) Stats() encoderStats {
 }
 
 func (ep *encodePipeline) findEvictLocked() int {
+	// Priority 1: oldest queued (not yet encoding) frame — avoids wasted JPEG CPU.
 	for i, j := range ep.queue {
 		if j.state == stateQueued {
 			return i
 		}
 	}
+	// Priority 2: oldest in-flight decoding frame if a newer encoded frame is already
+	// waiting behind it, so fresh compressed frames are not discarded for a slow head.
+	hasReady := false
+	for _, j := range ep.queue {
+		if j.state == stateReady {
+			hasReady = true
+			break
+		}
+	}
+	if hasReady {
+		for i, j := range ep.queue {
+			if j.state == stateDecoding {
+				return i
+			}
+		}
+	}
+	// Priority 3: oldest ready frame.
 	for i, j := range ep.queue {
 		if j.state == stateReady {
 			return i
 		}
 	}
+	// Priority 4: any remaining decoding frame.
 	for i, j := range ep.queue {
 		if j.state == stateDecoding {
 			return i

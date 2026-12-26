@@ -332,3 +332,162 @@ func TestSenderMultiClientZeroCopyRefCount(t *testing.T) {
 		t.Fatalf("goroutine leak after SenderClose: base=%d now=%d", baseGoroutines, g)
 	}
 }
+
+func TestToImageNV12WithStrideAndRoundTrip(t *testing.T) {
+	w, h := 128, 72
+	cw, ch := w/2, h/2
+	inPool := NewBoundedPool(4, defaultMaxPoolBufferSize)
+	outPool := NewBoundedPool(4, defaultMaxSendBufCap)
+	enc := newTJEncoder()
+	defer enc.Close()
+	dec := newTJDecoder()
+	defer dec.Close()
+
+	for _, pad := range []int{0, 64} {
+		yStride := w + pad
+		uvStride := w + pad
+		yPlane := make([]byte, yStride*h)
+		uvPlane := make([]byte, uvStride*ch)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				yPlane[y*yStride+x] = uint8((x + y*3) % 256)
+			}
+		}
+		for y := 0; y < ch; y++ {
+			for x := 0; x < cw; x++ {
+				uvPlane[y*uvStride+2*x+0] = uint8((x*2 + y) % 256)
+				uvPlane[y*uvStride+2*x+1] = uint8((255 - x - y*2) & 0xFF)
+			}
+		}
+
+		p := &Packet{
+			Header:      Header{Timestamp: 42},
+			ImageBuffer: inPool.Get().(*bytes.Buffer),
+			Quality:     85,
+		}
+		p.ToImageNV12(w, h, yPlane, yStride, uvPlane, uvStride)
+		img, ok := p.Image.(*image.YCbCr)
+		if !ok || img == nil {
+			t.Fatalf("pad=%d: expected non-nil YCbCr image", pad)
+		}
+		if img.Y[w-1] != yPlane[w-1] || img.Y[(h-1)*w+(w-1)] != yPlane[(h-1)*yStride+(w-1)] {
+			t.Fatalf("pad=%d: Y plane mismatch", pad)
+		}
+		if img.Cb[0] != uvPlane[0] || img.Cr[0] != uvPlane[1] {
+			t.Fatalf("pad=%d: UV origin mismatch", pad)
+		}
+		lastC := (ch-1)*cw + (cw - 1)
+		lastSrc := (ch-1)*uvStride + 2*(cw-1)
+		if img.Cb[lastC] != uvPlane[lastSrc] || img.Cr[lastC] != uvPlane[lastSrc+1] {
+			t.Fatalf("pad=%d: UV tail mismatch", pad)
+		}
+
+		pkt, err := enc.Encode(p, outPool)
+		p.releaseBuffers(inPool)
+		if err != nil {
+			t.Fatalf("pad=%d: encode failed: %v", pad, err)
+		}
+		rxPkt := &Packet{Buffer: append([]byte(nil), pkt.data[jpegWireHeaderBytes:]...)}
+		pkt.release()
+		if _, err := dec.Decode(rxPkt, inPool); err != nil {
+			t.Fatalf("pad=%d: decode failed: %v", pad, err)
+		}
+		if rxPkt.Image.Bounds().Dx() != w || rxPkt.Image.Bounds().Dy() != h {
+			t.Fatalf("pad=%d: decoded bounds mismatch: %v", pad, rxPkt.Image.Bounds())
+		}
+		rxPkt.releaseBuffers(inPool)
+	}
+}
+
+func TestEncodePipelineEvictsStalledDecodingBeforeReady(t *testing.T) {
+	ep := newEncodePipeline(defaultEncoderConfig(), nil, nil, nil, nil, nil)
+	ep.queue = []*encodeJob{
+		{state: stateDecoding, pkt: &Packet{Header: Header{Timestamp: 1}}},
+		{state: stateReady, pkt: &Packet{Header: Header{Timestamp: 2}}},
+		{state: stateReady, pkt: &Packet{Header: Header{Timestamp: 3}}},
+	}
+	idx := ep.findEvictLocked()
+	if idx != 0 {
+		t.Fatalf("expected stalled stateDecoding head (0) evicted before fresh stateReady frames, got idx=%d", idx)
+	}
+}
+
+func TestEncodePipelineSuppressesSingleMicroDropWarning(t *testing.T) {
+	cfg := defaultEncoderConfig()
+	cfg.Workers = 1
+	cfg.MaxPendingFrames = 2
+	cfg.LogInterval = 2 * time.Second
+	inPool := NewBoundedPool(4, 1024*1024)
+	outPool := NewBoundedPool(4, 1024*1024)
+
+	gate := make(chan struct{})
+	var mu sync.Mutex
+	var warns []string
+	ep := newEncodePipeline(
+		cfg, inPool, outPool,
+		func() frameEncoder {
+			return &fakeFrameEncoder{
+				fn: func(p *Packet, outPool *Pool) (*sendPacket, error) {
+					<-gate
+					return (&fakeFrameEncoder{}).Encode(p, outPool)
+				},
+			}
+		},
+		func(pkt *sendPacket) { pkt.release() },
+		func(level int, msg string) {
+			if level == logLevelWarning {
+				mu.Lock()
+				warns = append(warns, msg)
+				mu.Unlock()
+			}
+		},
+	)
+	ep.Start()
+	defer func() {
+		close(gate)
+		ep.Stop()
+	}()
+
+	// 3 frames with MaxPendingFrames=2 -> exactly 1 drop (suppressed from warning log).
+	for i := 0; i < 3; i++ {
+		ep.Enqueue(makeRawPacket(uint64(i), 1024))
+	}
+	if ep.Stats().Dropped != 1 {
+		t.Fatalf("expected 1 dropped frame, got %d", ep.Stats().Dropped)
+	}
+	mu.Lock()
+	w1 := len(warns)
+	mu.Unlock()
+	if w1 != 0 {
+		t.Fatalf("expected single micro-drop to stay quiet, got %d warnings", w1)
+	}
+
+	// 1 more drop -> warnDrops reaches 2 -> emits 1 warning.
+	ep.Enqueue(makeRawPacket(3, 1024))
+	mu.Lock()
+	w2 := len(warns)
+	mu.Unlock()
+	if w2 != 1 {
+		t.Fatalf("expected warning once drops reached 2, got %d warnings", w2)
+	}
+}
+
+func TestSenderAudioBufferSurvivesShortStall(t *testing.T) {
+	s := &Sender{
+		cfg:   defaultSenderConfig(),
+		logFn: func(int, string) {},
+	}
+	srv, cli := net.Pipe()
+	defer cli.Close()
+	s.SenderAdd(srv)
+	defer s.SenderClose()
+
+	// 90 audio packets (~1.9s @ 48kHz/1024) must survive without dropping audio.
+	for i := 0; i < 90; i++ {
+		s.SenderSendPacket(newOwnedSendPacket(make([]byte, 8192), true))
+	}
+	st := s.SenderStats()
+	if st.DroppedAudio != 0 {
+		t.Fatalf("expected 0 audio drops for 90 packets under defaultMaxSendAudioPackets=%d, got %d", defaultMaxSendAudioPackets, st.DroppedAudio)
+	}
+}

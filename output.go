@@ -97,6 +97,7 @@ func output_start(data C.uintptr_t) C.bool {
 	info := C.video_output_get_info(video)
 
 	switch info.format {
+	case C.VIDEO_FORMAT_NV12:
 	case C.VIDEO_FORMAT_I420:
 	case C.VIDEO_FORMAT_I444:
 	case C.VIDEO_FORMAT_BGRA:
@@ -181,6 +182,7 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 	format := info.format
 
 	switch info.format {
+	case C.VIDEO_FORMAT_NV12:
 	case C.VIDEO_FORMAT_I420:
 	case C.VIDEO_FORMAT_I444:
 	case C.VIDEO_FORMAT_BGRA:
@@ -188,7 +190,22 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 		format = C.VIDEO_FORMAT_I420
 	}
 
-	p.ToImage(C.obs_output_get_width(h.output), C.obs_output_get_height(h.output), format, frame.data)
+	if format == C.VIDEO_FORMAT_NV12 {
+		w := int(C.obs_output_get_width(h.output))
+		ht := int(C.obs_output_get_height(h.output))
+		s0 := int(frame.linesize[0])
+		s1 := int(frame.linesize[1])
+		ch := (ht + 1) / 2
+		if frame.data[0] != nil && frame.data[1] != nil && w > 0 && ht > 0 && s0 >= w && s1 >= ((w+1)/2)*2 {
+			p.ToImageNV12(
+				w, ht,
+				unsafe.Slice((*byte)(frame.data[0]), s0*ht), s0,
+				unsafe.Slice((*byte)(frame.data[1]), s1*ch), s1,
+			)
+		}
+	} else {
+		p.ToImage(C.obs_output_get_width(h.output), C.obs_output_get_height(h.output), format, frame.data)
+	}
 	if p.Image == nil {
 		p.releaseBuffers(h.pool)
 		return

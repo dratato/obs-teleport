@@ -35,7 +35,7 @@ import (
 
 const (
 	defaultMaxSendVideoPackets = 16
-	defaultMaxSendAudioPackets = 48
+	defaultMaxSendAudioPackets = 96
 	defaultMaxSendBytes        = 16 * 1024 * 1024
 	defaultMaxSendBufCap       = 8 * 1024 * 1024
 	defaultWriteTimeout        = 2 * time.Second

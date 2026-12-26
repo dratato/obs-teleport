@@ -655,7 +655,8 @@ func (r *receiver) enforceBoundsLocked(now time.Time) ([]*Packet, string) {
 	}
 
 	var warnMsg string
-	if r.lastWarnTime.IsZero() || now.Sub(r.lastWarnTime) >= r.cfg.LogInterval {
+	isTinyGap := len(r.queue) <= minQueueKeepPackets && r.queuedBytes < 1024*1024
+	if !isTinyGap && (r.lastWarnTime.IsZero() || now.Sub(r.lastWarnTime) >= r.cfg.LogInterval) {
 		r.lastWarnTime = now
 		warnMsg = fmt.Sprintf(
 			"receiver queue overloaded: span=%s depth=%d bytes=%d dropped_video=%d dropped_audio=%d",

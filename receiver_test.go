@@ -879,3 +879,51 @@ func TestReceiverRecoveryLogsRateLimited(t *testing.T) {
 		t.Fatalf("expected 1 rate-limited recovery log in 500ms window, got %d", count)
 	}
 }
+
+func TestReceiverTinyGapSkipsOverloadWarning(t *testing.T) {
+	clock := newFakeClock()
+	cfg := defaultReceiverConfig()
+	cfg.MaxQueueDuration = 500 * time.Millisecond
+	pool := NewBoundedPool(4, defaultMaxPoolBufferSize)
+
+	var mu sync.Mutex
+	var warns []string
+	rx := newReceiver(
+		cfg, pool,
+		func() receiverDecoder { return &fakeDecoder{} },
+		func(p *Packet) {},
+		func() {},
+		func(level int, msg string) {
+			if level == logLevelWarning {
+				mu.Lock()
+				warns = append(warns, msg)
+				mu.Unlock()
+			}
+		},
+	)
+	rx.nowFn = clock.Now
+	rx.mu.Lock()
+	rx.queue = []*Packet{
+		makeVideoPacket(0, 1024, 1024),
+		makeAudioPacket(uint64(10*time.Millisecond), 8192),
+		makeAudioPacket(uint64(960*time.Millisecond), 8192),
+	}
+	rx.videoCount = 1
+	rx.audioCount = 2
+	rx.queuedBytes = 1024 + 16384
+	for _, p := range rx.queue {
+		p.enqueuedAt = clock.Now()
+	}
+	// Eviction drops the 1 video frame leaving 2 tiny audio packets -> must suppress overloaded warning.
+	_, msg := rx.enforceBoundsLocked(clock.Now())
+	rx.mu.Unlock()
+	if msg != "" {
+		t.Fatalf("expected no overload warning for 2-packet tiny gap, got: %s", msg)
+	}
+	mu.Lock()
+	if len(warns) != 0 {
+		mu.Unlock()
+		t.Fatalf("expected 0 warnings, got %d", len(warns))
+	}
+	mu.Unlock()
+}

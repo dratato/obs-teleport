@@ -18,6 +18,8 @@
 // along with obs-teleport. If not, see <http://www.gnu.org/licenses/>.
 //
 
+#include <stddef.h>
+#include <stdint.h>
 #include <obs-module.h>
 #include <jconfig.h>
 #include <turbojpeg.h>
@@ -39,4 +41,18 @@ void set_modified_callback2(obs_property_t* prop, obs_property_modified2_t callb
 
 tjhandle tj3_init(int initType) {
 	return tj3Init(initType);
+}
+
+void nv12_to_i420_uv(const uint8_t *restrict src, int src_stride,
+                     uint8_t *restrict dst_cb, uint8_t *restrict dst_cr,
+                     int chroma_width, int chroma_height) {
+    for (int y = 0; y < chroma_height; y++) {
+        const uint8_t *row = src + (size_t)y * (size_t)src_stride;
+        uint8_t *cb = dst_cb + (size_t)y * (size_t)chroma_width;
+        uint8_t *cr = dst_cr + (size_t)y * (size_t)chroma_width;
+        for (int x = 0; x < chroma_width; x++) {
+            cb[x] = row[2 * x + 0];
+            cr[x] = row[2 * x + 1];
+        }
+    }
 }
