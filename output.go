@@ -197,7 +197,7 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 		s1 := int(frame.linesize[1])
 		ch := (ht + 1) / 2
 		if frame.data[0] != nil && frame.data[1] != nil && w > 0 && ht > 0 && s0 >= w && s1 >= ((w+1)/2)*2 {
-			p.ToImageNV12(
+			p.StageNV12(
 				w, ht,
 				unsafe.Slice((*byte)(frame.data[0]), s0*ht), s0,
 				unsafe.Slice((*byte)(frame.data[1]), s1*ch), s1,
@@ -206,7 +206,7 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 	} else {
 		p.ToImage(C.obs_output_get_width(h.output), C.obs_output_get_height(h.output), format, frame.data)
 	}
-	if p.Image == nil {
+	if !p.hasFrame() {
 		p.releaseBuffers(h.pool)
 		return
 	}

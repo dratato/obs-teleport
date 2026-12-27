@@ -491,3 +491,265 @@ func TestSenderAudioBufferSurvivesShortStall(t *testing.T) {
 		t.Fatalf("expected 0 audio drops for 90 packets under defaultMaxSendAudioPackets=%d, got %d", defaultMaxSendAudioPackets, st.DroppedAudio)
 	}
 }
+
+func TestStageNV12DeferredWorkerRoundTrip(t *testing.T) {
+	inPool := NewBoundedPool(4, defaultMaxPoolBufferSize)
+	outPool := NewBoundedPool(4, defaultMaxSendBufCap)
+	dec := newTJDecoder()
+	defer dec.Close()
+
+	absDiff := func(a, b uint8) int {
+		if a > b {
+			return int(a - b)
+		}
+		return int(b - a)
+	}
+
+	cases := []struct {
+		w, h, pad int
+	}{
+		{128, 72, 0},
+		{128, 72, 64},
+		{127, 71, 32},
+	}
+
+	for _, tc := range cases {
+		w, h, pad := tc.w, tc.h, tc.pad
+		cw, ch := (w+1)/2, (h+1)/2
+		uvRow := cw * 2
+		yStride := w + pad
+		uvStride := uvRow + pad
+		yPlane := make([]byte, yStride*h)
+		uvPlane := make([]byte, uvStride*ch)
+		// Smooth gradient keeps lossy JPEG error small while exposing swapped U/V or stride bugs.
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				yPlane[y*yStride+x] = uint8(32 + (x*160)/w)
+			}
+		}
+		for y := 0; y < ch; y++ {
+			for x := 0; x < cw; x++ {
+				uvPlane[y*uvStride+2*x+0] = uint8(40 + (x*160)/cw)
+				uvPlane[y*uvStride+2*x+1] = uint8(210 - (y*150)/ch)
+			}
+		}
+
+		// Oversized backing buffer confirms frameBytes reports logical len, not Cap().
+		rawBuf := bytes.NewBuffer(make([]byte, 0, 4*1024*1024))
+		p := &Packet{
+			Header:      Header{Timestamp: 777},
+			ImageBuffer: rawBuf,
+			Quality:     95,
+		}
+		p.StageNV12(w, h, yPlane, yStride, uvPlane, uvStride)
+		if p.Image != nil {
+			t.Fatalf("%dx%d pad=%d: expected deferred p.Image == nil", w, h, pad)
+		}
+		if !p.hasFrame() {
+			t.Fatalf("%dx%d pad=%d: expected staged NV12 packet to report hasFrame()==true", w, h, pad)
+		}
+		pw, ph := cw*2, ch*2
+		wantBytes := int64(pw*ph + uvRow*ch)
+		if got := p.frameBytes(); got != wantBytes {
+			t.Fatalf("%dx%d pad=%d: frameBytes=%d, want %d (must not use cap=%d)", w, h, pad, got, wantBytes, rawBuf.Cap())
+		}
+
+		var gotPkt *sendPacket
+		done := make(chan struct{})
+		errCh := make(chan string, 1)
+		cfg := defaultEncoderConfig()
+		cfg.Workers = 2
+		ep := newEncodePipeline(
+			cfg, inPool, outPool,
+			func() frameEncoder { return newTJEncoder() },
+			func(pkt *sendPacket) {
+				gotPkt = pkt
+				close(done)
+			},
+			func(level int, msg string) {
+				if level == logLevelError {
+					select {
+					case errCh <- msg:
+					default:
+					}
+				}
+			},
+		)
+		ep.Start()
+		if !ep.Enqueue(p) {
+			ep.Stop()
+			t.Fatalf("%dx%d pad=%d: Enqueue returned false", w, h, pad)
+		}
+		select {
+		case <-done:
+		case msg := <-errCh:
+			ep.Stop()
+			t.Fatalf("%dx%d pad=%d: encode error: %s", w, h, pad, msg)
+		case <-time.After(2 * time.Second):
+			ep.Stop()
+			t.Fatalf("%dx%d pad=%d: timed out waiting for encoded packet", w, h, pad)
+		}
+		ep.Stop()
+
+		if ep.Stats().PeakQueueBytes != wantBytes {
+			gotPkt.release()
+			t.Fatalf("%dx%d pad=%d: PeakQueueBytes=%d, want %d", w, h, pad, ep.Stats().PeakQueueBytes, wantBytes)
+		}
+
+		rxPkt := &Packet{Buffer: append([]byte(nil), gotPkt.data[jpegWireHeaderBytes:]...)}
+		gotPkt.release()
+		if _, err := dec.Decode(rxPkt, inPool); err != nil {
+			t.Fatalf("%dx%d pad=%d: decode failed: %v", w, h, pad, err)
+		}
+		img, ok := rxPkt.Image.(*image.YCbCr)
+		if !ok || img.Rect.Dx() != w || img.Rect.Dy() != h {
+			rxPkt.releaseBuffers(inPool)
+			t.Fatalf("%dx%d pad=%d: decoded image mismatch: %T %v", w, h, pad, rxPkt.Image, rxPkt.Image.Bounds())
+		}
+		// Spot-check interior Y, Cb, Cr to verify UV planes were not swapped or shifted.
+		sy, sx := h/2, w/2
+		scy, scx := ch/2, cw/2
+		if d := absDiff(img.Y[sy*img.YStride+sx], yPlane[sy*yStride+sx]); d > 10 {
+			t.Fatalf("%dx%d pad=%d: Y mismatch at center: got=%d want=%d", w, h, pad, img.Y[sy*img.YStride+sx], yPlane[sy*yStride+sx])
+		}
+		if d := absDiff(img.Cb[scy*img.CStride+scx], uvPlane[scy*uvStride+2*scx]); d > 10 {
+			t.Fatalf("%dx%d pad=%d: Cb mismatch at center: got=%d want=%d", w, h, pad, img.Cb[scy*img.CStride+scx], uvPlane[scy*uvStride+2*scx])
+		}
+		if d := absDiff(img.Cr[scy*img.CStride+scx], uvPlane[scy*uvStride+2*scx+1]); d > 10 {
+			t.Fatalf("%dx%d pad=%d: Cr mismatch at center: got=%d want=%d", w, h, pad, img.Cr[scy*img.CStride+scx], uvPlane[scy*uvStride+2*scx+1])
+		}
+		rxPkt.releaseBuffers(inPool)
+	}
+
+	// Invalid parameters must leave packet empty.
+	bad := &Packet{ImageBuffer: bytes.NewBuffer(make([]byte, 0, 1024))}
+	bad.StageNV12(16, 16, make([]byte, 10), 16, make([]byte, 128), 16)
+	if bad.hasFrame() {
+		t.Fatalf("expected invalid StageNV12 call to leave hasFrame()==false")
+	}
+}
+
+func TestEncodePipelineRawBytesUsesLenNotCap(t *testing.T) {
+	cfg := defaultEncoderConfig()
+	cfg.Workers = 1
+	inPool := NewBoundedPool(4, 16*1024*1024)
+	outPool := NewBoundedPool(4, 1024*1024)
+
+	gate := make(chan struct{})
+	ep := newEncodePipeline(
+		cfg, inPool, outPool,
+		func() frameEncoder {
+			return &fakeFrameEncoder{
+				fn: func(p *Packet, outPool *Pool) (*sendPacket, error) {
+					<-gate
+					return (&fakeFrameEncoder{}).Encode(p, outPool)
+				},
+			}
+		},
+		func(pkt *sendPacket) { pkt.release() },
+		nil,
+	)
+	ep.Start()
+	defer func() {
+		close(gate)
+		ep.Stop()
+	}()
+
+	// 8 MiB buffer cap, 16-byte RGBA payload.
+	ep.Enqueue(makeRawPacket(1, 8*1024*1024))
+	st := ep.Stats()
+	if st.PeakQueueBytes != 16 {
+		t.Fatalf("expected PeakQueueBytes=16 (actual frame len), got %d", st.PeakQueueBytes)
+	}
+}
+
+func TestEncodePipelineOverloadWarningTracksPeakAfterDrain(t *testing.T) {
+	cfg := defaultEncoderConfig()
+	cfg.Workers = 1
+	cfg.MaxPendingFrames = 2
+	cfg.LogInterval = 2 * time.Second
+	inPool := NewBoundedPool(8, 1024*1024)
+	outPool := NewBoundedPool(8, 1024*1024)
+
+	var clkMu sync.Mutex
+	now := time.Unix(1000, 0)
+	started := make(chan struct{}, 1)
+	var block atomic.Bool
+	block.Store(true)
+	gate := make(chan struct{})
+
+	var warnMu sync.Mutex
+	var warns []string
+	ep := newEncodePipeline(
+		cfg, inPool, outPool,
+		func() frameEncoder {
+			return &fakeFrameEncoder{
+				fn: func(p *Packet, outPool *Pool) (*sendPacket, error) {
+					select {
+					case started <- struct{}{}:
+					default:
+					}
+					if block.Load() {
+						<-gate
+					}
+					return (&fakeFrameEncoder{}).Encode(p, outPool)
+				},
+			}
+		},
+		func(pkt *sendPacket) { pkt.release() },
+		func(level int, msg string) {
+			if level == logLevelWarning {
+				warnMu.Lock()
+				warns = append(warns, msg)
+				warnMu.Unlock()
+			}
+		},
+	)
+	ep.nowFn = func() time.Time {
+		clkMu.Lock()
+		defer clkMu.Unlock()
+		return now
+	}
+	ep.Start()
+	defer ep.Stop()
+
+	// Frame 0 occupies the single worker.
+	ep.Enqueue(makeRawPacket(0, 64*1024))
+	<-started
+	// Fill queue (depth=2) and trigger 2 drops -> immediate first warning.
+	ep.Enqueue(makeRawPacket(1, 64*1024))
+	ep.Enqueue(makeRawPacket(2, 64*1024))
+	ep.Enqueue(makeRawPacket(3, 64*1024))
+
+	// Trigger 2 more drops inside the same LogInterval (suppressed until interval elapses).
+	ep.Enqueue(makeRawPacket(4, 64*1024))
+	ep.Enqueue(makeRawPacket(5, 64*1024))
+
+	// Drain completely back to depth=0.
+	block.Store(false)
+	close(gate)
+	waitForCondition(t, 2*time.Second, func() bool {
+		st := ep.Stats()
+		return st.QueueDepth == 0 && st.InFlight == 0
+	}, "encoder drained before delayed warning")
+
+	// Advance clock past LogInterval and enqueue one normal frame (depth=1, bytes=16).
+	clkMu.Lock()
+	now = now.Add(3 * time.Second)
+	clkMu.Unlock()
+	ep.Enqueue(makeRawPacket(6, 64*1024))
+
+	warnMu.Lock()
+	defer warnMu.Unlock()
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 warnings, got %d: %v", len(warns), warns)
+	}
+	want1 := "encoder queue overloaded: depth=2 peak_depth=2 bytes=32 peak_bytes=32 dropped=2"
+	if warns[0] != want1 {
+		t.Fatalf("warning[0]=%q, want %q", warns[0], want1)
+	}
+	want2 := "encoder queue overloaded: depth=1 peak_depth=2 bytes=16 peak_bytes=32 dropped=2"
+	if warns[1] != want2 {
+		t.Fatalf("warning[1]=%q, want %q", warns[1], want2)
+	}
+}

@@ -29,6 +29,7 @@ package main
 //
 // extern tjhandle tj3_init(int initType);
 // extern void nv12_to_i420_uv(const uint8_t *src, int src_stride, uint8_t *dst_cb, uint8_t *dst_cr, int chroma_width, int chroma_height);
+// extern int tj3_compress_from_yuv_planes(tjhandle handle, const uint8_t *y, int y_stride, const uint8_t *cb, int cb_stride, const uint8_t *cr, int cr_stride, int width, int height, unsigned char **jpegBuf, size_t *jpegSize);
 //
 import "C"
 import (
@@ -51,7 +52,9 @@ const (
 )
 
 type tjEncoder struct {
-	ctx C.tjhandle
+	ctx       C.tjhandle
+	cbScratch []byte
+	crScratch []byte
 }
 
 func newTJEncoder() *tjEncoder {
@@ -75,15 +78,17 @@ func (e *tjEncoder) Close() {
 		C.tj3Destroy(e.ctx)
 		e.ctx = nil
 	}
+	e.cbScratch = nil
+	e.crScratch = nil
 }
 
 func (e *tjEncoder) reset() {
 	e.Close()
 }
 
-// Encode compresses p.Image directly into a pooled wire-format sendPacket with zero extra JPEG copy.
+// Encode compresses a packet frame (staged NV12, YCbCr, or RGBA) directly into a pooled wire-format sendPacket with zero extra JPEG copy.
 func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
-	if p == nil || p.Image == nil {
+	if !p.hasFrame() {
 		return nil, errors.New("nil packet or image")
 	}
 	if err := e.ensureHandle(); err != nil {
@@ -98,13 +103,12 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 	}
 
 	var (
-		subsampling C.int
-		maxJPEG     C.size_t
-		size        C.size_t
-		tmp         *C.uchar
-		pinner      runtime.Pinner
-		outBuf      *bytes.Buffer
-		wireBuf     []byte
+		maxJPEG C.size_t
+		size    C.size_t
+		tmp     *C.uchar
+		pinner  runtime.Pinner
+		outBuf  *bytes.Buffer
+		wireBuf []byte
 	)
 
 	releaseOnErr := func() {
@@ -132,32 +136,17 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 		}
 	}
 
-	switch img := p.Image.(type) {
-	case *image.YCbCr:
-		if len(img.Y) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
-			return nil, errors.New("empty yuv image")
-		}
-		switch img.SubsampleRatio {
-		case image.YCbCrSubsampleRatio420:
-			subsampling = C.TJSAMP_420
-		case image.YCbCrSubsampleRatio422:
-			subsampling = C.TJSAMP_422
-		case image.YCbCrSubsampleRatio444:
-			subsampling = C.TJSAMP_444
-		default:
-			return nil, errors.New("invalid subsampling")
-		}
-
+	compressYUVPlanes := func(w, h int, subsampling C.int, y []byte, yStride int, cb []byte, cbStride int, cr []byte, crStride int) error {
 		if C.tj3Set(e.ctx, C.TJPARAM_SUBSAMP, subsampling) != 0 ||
 			C.tj3Set(e.ctx, C.TJPARAM_COLORSPACE, C.TJCS_YCbCr) != 0 {
 			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
 			e.reset()
-			return nil, fmt.Errorf("jpeg yuv param failed: %s", msg)
+			return fmt.Errorf("jpeg yuv param failed: %s", msg)
 		}
 
-		maxJPEG = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), subsampling)
+		maxJPEG = C.tj3JPEGBufSize(C.int(w), C.int(h), subsampling)
 		if maxJPEG == 0 {
-			return nil, errors.New("invalid jpeg output buffer size")
+			return errors.New("invalid jpeg output buffer size")
 		}
 
 		outBuf = outPool.Get().(*bytes.Buffer)
@@ -168,49 +157,103 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 		size = maxJPEG
 		tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
 		pinner.Pin(tmp)
-		rc := C.tj3CompressFromYUV8(e.ctx, (*C.uchar)(&img.Y[0]), C.int(img.Rect.Dx()), 1, C.int(img.Rect.Dy()), &tmp, &size)
+		rc := C.tj3_compress_from_yuv_planes(
+			e.ctx,
+			(*C.uchar)(&y[0]), C.int(yStride),
+			(*C.uchar)(&cb[0]), C.int(cbStride),
+			(*C.uchar)(&cr[0]), C.int(crStride),
+			C.int(w), C.int(h),
+			&tmp, &size,
+		)
 		pinner.Unpin()
 		if rc != 0 {
 			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
 			e.reset()
 			releaseOnErr()
-			return nil, fmt.Errorf("jpeg yuv compress failed: %s", msg)
+			return fmt.Errorf("jpeg yuv compress failed: %s", msg)
 		}
-	case *image.RGBA:
-		if len(img.Pix) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
-			return nil, errors.New("empty rgba image")
-		}
-		if C.tj3Set(e.ctx, C.TJPARAM_SUBSAMP, C.TJSAMP_444) != 0 ||
-			C.tj3Set(e.ctx, C.TJPARAM_COLORSPACE, C.TJCS_RGB) != 0 {
-			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
-			e.reset()
-			return nil, fmt.Errorf("jpeg rgb param failed: %s", msg)
-		}
+		return nil
+	}
 
-		maxJPEG = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), C.TJSAMP_444)
-		if maxJPEG == 0 {
-			return nil, errors.New("invalid jpeg output buffer size")
+	if len(p.nv12.y) > 0 {
+		w, h := p.nv12.width, p.nv12.height
+		cw := (w + 1) / 2
+		ch := (h + 1) / 2
+		pw := cw * 2
+		ph := ch * 2
+		cSize := cw * ch
+		if w <= 0 || h <= 0 || w > maxJPEGDimension || h > maxJPEGDimension ||
+			len(p.nv12.y) < pw*ph || len(p.nv12.uv) < pw*ch {
+			return nil, errors.New("invalid staged nv12 image")
 		}
-
-		outBuf = outPool.Get().(*bytes.Buffer)
-		totalCap := jpegWireHeaderBytes + int(maxJPEG)
-		outBuf.Grow(totalCap)
-		wireBuf = outBuf.Bytes()[:totalCap]
-
-		size = maxJPEG
-		tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
-		pinner.Pin(tmp)
-		// Preserve upstream TJPF_BGRX wire byte order for compatibility with existing receivers.
-		rc := C.tj3Compress8(e.ctx, (*C.uchar)(&img.Pix[0]), C.int(img.Rect.Dx()), 0, C.int(img.Rect.Dy()), C.TJPF_BGRX, &tmp, &size)
-		pinner.Unpin()
-		if rc != 0 {
-			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
-			e.reset()
-			releaseOnErr()
-			return nil, fmt.Errorf("jpeg rgb compress failed: %s", msg)
+		if cap(e.cbScratch) < cSize {
+			e.cbScratch = make([]byte, cSize)
 		}
-	default:
-		return nil, errors.New("invalid image type")
+		if cap(e.crScratch) < cSize {
+			e.crScratch = make([]byte, cSize)
+		}
+		cb := e.cbScratch[:cSize]
+		cr := e.crScratch[:cSize]
+		C.nv12_to_i420_uv((*C.uint8_t)(&p.nv12.uv[0]), C.int(pw), (*C.uint8_t)(&cb[0]), (*C.uint8_t)(&cr[0]), C.int(cw), C.int(ch))
+		if err := compressYUVPlanes(w, h, C.TJSAMP_420, p.nv12.y, pw, cb, cw, cr, cw); err != nil {
+			return nil, err
+		}
+	} else {
+		switch img := p.Image.(type) {
+		case *image.YCbCr:
+			if len(img.Y) == 0 || len(img.Cb) == 0 || len(img.Cr) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+				return nil, errors.New("empty yuv image")
+			}
+			var subsampling C.int
+			switch img.SubsampleRatio {
+			case image.YCbCrSubsampleRatio420:
+				subsampling = C.TJSAMP_420
+			case image.YCbCrSubsampleRatio422:
+				subsampling = C.TJSAMP_422
+			case image.YCbCrSubsampleRatio444:
+				subsampling = C.TJSAMP_444
+			default:
+				return nil, errors.New("invalid subsampling")
+			}
+			if err := compressYUVPlanes(img.Rect.Dx(), img.Rect.Dy(), subsampling, img.Y, img.YStride, img.Cb, img.CStride, img.Cr, img.CStride); err != nil {
+				return nil, err
+			}
+		case *image.RGBA:
+			if len(img.Pix) == 0 || img.Rect.Dx() <= 0 || img.Rect.Dy() <= 0 {
+				return nil, errors.New("empty rgba image")
+			}
+			if C.tj3Set(e.ctx, C.TJPARAM_SUBSAMP, C.TJSAMP_444) != 0 ||
+				C.tj3Set(e.ctx, C.TJPARAM_COLORSPACE, C.TJCS_RGB) != 0 {
+				msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+				e.reset()
+				return nil, fmt.Errorf("jpeg rgb param failed: %s", msg)
+			}
+
+			maxJPEG = C.tj3JPEGBufSize(C.int(img.Rect.Dx()), C.int(img.Rect.Dy()), C.TJSAMP_444)
+			if maxJPEG == 0 {
+				return nil, errors.New("invalid jpeg output buffer size")
+			}
+
+			outBuf = outPool.Get().(*bytes.Buffer)
+			totalCap := jpegWireHeaderBytes + int(maxJPEG)
+			outBuf.Grow(totalCap)
+			wireBuf = outBuf.Bytes()[:totalCap]
+
+			size = maxJPEG
+			tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
+			pinner.Pin(tmp)
+			// Preserve upstream TJPF_BGRX wire byte order for compatibility with existing receivers.
+			rc := C.tj3Compress8(e.ctx, (*C.uchar)(&img.Pix[0]), C.int(img.Rect.Dx()), 0, C.int(img.Rect.Dy()), C.TJPF_BGRX, &tmp, &size)
+			pinner.Unpin()
+			if rc != 0 {
+				msg := C.GoString(C.tj3GetErrorStr(e.ctx))
+				e.reset()
+				releaseOnErr()
+				return nil, fmt.Errorf("jpeg rgb compress failed: %s", msg)
+			}
+		default:
+			return nil, errors.New("invalid image type")
+		}
 	}
 
 	p.Header.Type = [4]byte{'J', 'P', 'E', 'G'}
@@ -218,6 +261,13 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 	writeHeaders(int32(size))
 
 	return newPooledSendPacket(outBuf, jpegWireHeaderBytes+int(size), false, outPool), nil
+}
+
+type nv12Frame struct {
+	width  int
+	height int
+	y      []byte
+	uv     []byte
 }
 
 type Packet struct {
@@ -231,6 +281,7 @@ type Packet struct {
 	Image          image.Image
 	ImageBuffer    *bytes.Buffer
 
+	nv12            nv12Frame
 	state           packetState
 	gen             uint64
 	enqueuedAt      time.Time
@@ -238,6 +289,30 @@ type Packet struct {
 	compressedBytes int64
 	decodedBytes    int64
 	relTimestamp    uint64
+}
+
+func (p *Packet) hasFrame() bool {
+	return p != nil && (p.Image != nil || len(p.nv12.y) > 0)
+}
+
+func (p *Packet) frameBytes() int64 {
+	if p == nil {
+		return 0
+	}
+	if len(p.nv12.y) > 0 {
+		return int64(len(p.nv12.y) + len(p.nv12.uv))
+	}
+	switch img := p.Image.(type) {
+	case *image.YCbCr:
+		return int64(len(img.Y) + len(img.Cb) + len(img.Cr))
+	case *image.RGBA:
+		return int64(len(img.Pix))
+	default:
+		if p.ImageBuffer != nil {
+			return int64(p.ImageBuffer.Len())
+		}
+		return 0
+	}
 }
 
 func (p *Packet) releaseBuffers(pool *Pool) {
@@ -250,6 +325,7 @@ func (p *Packet) releaseBuffers(pool *Pool) {
 	p.ImageBuffer = nil
 	p.Image = nil
 	p.Buffer = nil
+	p.nv12 = nv12Frame{}
 	p.compressedBytes = 0
 	p.decodedBytes = 0
 }
@@ -431,8 +507,63 @@ func (p *Packet) FromJPEG(pool *Pool) {
 	p.decodedBytes = decodedBytes
 }
 
+// StageNV12 copies packed NV12 Y and UV planes into p.ImageBuffer without UV deinterleaving
+// so encode workers can convert and compress off the caller thread.
+// Odd dimensions are edge-padded to 2-pixel alignment to satisfy TurboJPEG 4:2:0 plane requirements.
+func (p *Packet) StageNV12(w, h int, srcY []byte, stride0 int, srcUV []byte, stride1 int) {
+	if p == nil || p.ImageBuffer == nil || w <= 0 || h <= 0 || w > maxJPEGDimension || h > maxJPEGDimension || stride0 < w {
+		return
+	}
+	cw := (w + 1) / 2
+	ch := (h + 1) / 2
+	pw := cw * 2
+	ph := ch * 2
+	if stride1 < pw || len(srcY) < stride0*(h-1)+w || len(srcUV) < stride1*(ch-1)+pw {
+		return
+	}
+	ySize := pw * ph
+	uvSize := pw * ch
+	total := ySize + uvSize
+
+	p.ImageBuffer.Reset()
+	p.ImageBuffer.Grow(total)
+	buf := p.ImageBuffer.Bytes()[:total]
+	dstY := buf[:ySize]
+	dstUV := buf[ySize:total]
+
+	if stride0 == w && pw == w {
+		copy(dstY, srcY[:w*h])
+	} else {
+		for y := 0; y < h; y++ {
+			dstRow := dstY[y*pw : y*pw+w]
+			copy(dstRow, srcY[y*stride0:y*stride0+w])
+			if pw > w {
+				dstY[y*pw+w] = dstRow[w-1]
+			}
+		}
+	}
+	if ph > h {
+		copy(dstY[h*pw:ph*pw], dstY[(h-1)*pw:h*pw])
+	}
+	if stride1 == pw {
+		copy(dstUV, srcUV[:uvSize])
+	} else {
+		for y := 0; y < ch; y++ {
+			copy(dstUV[y*pw:(y+1)*pw], srcUV[y*stride1:y*stride1+pw])
+		}
+	}
+
+	p.Image = nil
+	p.nv12 = nv12Frame{
+		width:  w,
+		height: h,
+		y:      dstY,
+		uv:     dstUV,
+	}
+}
+
 func (p *Packet) ToImageNV12(w, h int, srcY []byte, stride0 int, srcUV []byte, stride1 int) {
-	if p == nil || p.ImageBuffer == nil || w <= 0 || h <= 0 || stride0 < w {
+	if p == nil || p.ImageBuffer == nil || w <= 0 || h <= 0 || w > maxJPEGDimension || h > maxJPEGDimension || stride0 < w {
 		return
 	}
 	cw := (w + 1) / 2
@@ -461,6 +592,7 @@ func (p *Packet) ToImageNV12(w, h int, srcY []byte, stride0 int, srcUV []byte, s
 
 	C.nv12_to_i420_uv((*C.uint8_t)(&srcUV[0]), C.int(stride1), (*C.uint8_t)(&Cb[0]), (*C.uint8_t)(&Cr[0]), C.int(cw), C.int(ch))
 
+	p.nv12 = nv12Frame{}
 	p.Image = &image.YCbCr{
 		Rect:           image.Rect(0, 0, w, h),
 		YStride:        w,

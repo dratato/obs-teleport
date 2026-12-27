@@ -97,19 +97,21 @@ type encodePipeline struct {
 	logFn      func(level int, msg string)
 	nowFn      func() time.Time
 
-	mu           sync.Mutex
-	cond         *sync.Cond
-	wg           sync.WaitGroup
-	started      bool
-	closed       bool
-	gen          uint64
-	queue        []*encodeJob
-	queuedBytes  int64
-	inFlight     int
-	lastWarnTime time.Time
-	warnDrops    uint64
-	lastErrTime  time.Time
-	supErrs      uint64
+	mu            sync.Mutex
+	cond          *sync.Cond
+	wg            sync.WaitGroup
+	started       bool
+	closed        bool
+	gen           uint64
+	queue         []*encodeJob
+	queuedBytes   int64
+	inFlight      int
+	lastWarnTime  time.Time
+	warnDrops     uint64
+	warnPeakDepth int
+	warnPeakBytes int64
+	lastErrTime   time.Time
+	supErrs       uint64
 
 	wakeMu    sync.Mutex
 	wakeTimer *time.Timer
@@ -189,17 +191,14 @@ func (ep *encodePipeline) Stop() {
 }
 
 func (ep *encodePipeline) Enqueue(p *Packet) bool {
-	if p == nil || p.Image == nil {
+	if !p.hasFrame() {
 		if p != nil {
 			p.releaseBuffers(ep.inPool)
 		}
 		return false
 	}
 
-	rawBytes := int64(0)
-	if p.ImageBuffer != nil {
-		rawBytes = int64(p.ImageBuffer.Cap())
-	}
+	rawBytes := p.frameBytes()
 	now := ep.nowFn()
 	job := &encodeJob{
 		pkt:        p,
@@ -247,10 +246,24 @@ func (ep *encodePipeline) Enqueue(p *Packet) bool {
 		ep.stats.PeakQueueBytes = ep.queuedBytes
 	}
 
+	if ep.warnDrops > 0 {
+		if len(ep.queue) > ep.warnPeakDepth {
+			ep.warnPeakDepth = len(ep.queue)
+		}
+		if ep.queuedBytes > ep.warnPeakBytes {
+			ep.warnPeakBytes = ep.queuedBytes
+		}
+	}
+
 	if ep.warnDrops >= 2 && (ep.lastWarnTime.IsZero() || now.Sub(ep.lastWarnTime) >= ep.cfg.LogInterval) {
 		ep.lastWarnTime = now
-		warnMsg = fmt.Sprintf("encoder queue overloaded: depth=%d bytes=%d dropped=%d", len(ep.queue), ep.queuedBytes, ep.warnDrops)
+		warnMsg = fmt.Sprintf(
+			"encoder queue overloaded: depth=%d peak_depth=%d bytes=%d peak_bytes=%d dropped=%d",
+			len(ep.queue), ep.warnPeakDepth, ep.queuedBytes, ep.warnPeakBytes, ep.warnDrops,
+		)
 		ep.warnDrops = 0
+		ep.warnPeakDepth = 0
+		ep.warnPeakBytes = 0
 	}
 
 	ep.cond.Broadcast()

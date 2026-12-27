@@ -56,3 +56,14 @@ void nv12_to_i420_uv(const uint8_t *restrict src, int src_stride,
         }
     }
 }
+
+int tj3_compress_from_yuv_planes(tjhandle handle,
+                                 const uint8_t *y, int y_stride,
+                                 const uint8_t *cb, int cb_stride,
+                                 const uint8_t *cr, int cr_stride,
+                                 int width, int height,
+                                 unsigned char **jpegBuf, size_t *jpegSize) {
+    const unsigned char *planes[3] = { y, cb, cr };
+    int strides[3] = { y_stride, cb_stride, cr_stride };
+    return tj3CompressFromYUVPlanes8(handle, planes, width, strides, height, jpegBuf, jpegSize);
+}
