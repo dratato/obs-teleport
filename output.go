@@ -26,6 +26,7 @@ package main
 import "C"
 import (
 	"bytes"
+	"fmt"
 	"net"
 	"runtime/cgo"
 	"strconv"
@@ -48,6 +49,15 @@ type teleportOutput struct {
 	output          *C.obs_output_t
 	cachedQuality   atomic.Int32
 	qualityLoadedAt atomic.Int64
+	rawCopyNs       atomic.Int64
+	rawCopyMaxNs    atomic.Int64
+	rawCopyCount    atomic.Uint64
+	audioPkts       atomic.Uint64
+	audioBytes      atomic.Uint64
+	lastW           atomic.Int32
+	lastH           atomic.Int32
+	lastFmt         atomic.Int32
+	diag            *diagLoop
 }
 
 //export output_get_name
@@ -76,6 +86,109 @@ func output_create(settings *C.obs_data_t, output *C.obs_output_t) C.uintptr_t {
 	)
 	h.enc.Start()
 
+	if isDiagEnabled() {
+		var (
+			prevEnc      encoderStats
+			prevSnd      senderStats
+			prevMem      = readGoMemSnap()
+			prevEncBytes uint64
+			prevCopyNs   int64
+			prevCopyCnt  uint64
+			prevAudPkts  uint64
+			prevAudBytes uint64
+		)
+		h.diag = startDiagLoop(defaultDiagInterval, func(dt float64) string {
+			enc := h.enc.Stats()
+			maxEncNs, maxJpegB, curEncBytes := h.enc.takeDiagInterval()
+			snd := h.SenderStats()
+			mem := readGoMemSnap()
+
+			dSub := enc.Submitted - prevEnc.Submitted
+			dEnc := enc.Encoded - prevEnc.Encoded
+			dEmit := enc.Emitted - prevEnc.Emitted
+			dEncNs := enc.TotalEncodeNs - prevEnc.TotalEncodeNs
+			dEncBytes := curEncBytes - prevEncBytes
+			dAudPkts := h.audioPkts.Load() - prevAudPkts
+			dAudBytes := h.audioBytes.Load() - prevAudBytes
+			dSentVB := snd.SentVideoBytes - prevSnd.SentVideoBytes
+			dSentAB := snd.SentAudioBytes - prevSnd.SentAudioBytes
+			curCopyNs := h.rawCopyNs.Load()
+			curCopyCnt := h.rawCopyCount.Load()
+			dCopyNs := curCopyNs - prevCopyNs
+			dCopyCnt := curCopyCnt - prevCopyCnt
+			maxCopyNs := h.rawCopyMaxNs.Swap(0)
+
+			prevEnc = enc
+			prevSnd = snd
+			prevEncBytes = curEncBytes
+			prevCopyNs = curCopyNs
+			prevCopyCnt = curCopyCnt
+			prevAudPkts = h.audioPkts.Load()
+			prevAudBytes = h.audioBytes.Load()
+			dAlloc := mem.allocBytes - prevMem.allocBytes
+			prevMem = mem
+
+			if snd.ActiveClients == 0 && dSub == 0 && dAudPkts == 0 {
+				return ""
+			}
+
+			encAvgMs := 0.0
+			if dEnc > 0 {
+				encAvgMs = float64(dEncNs) / float64(dEnc) / 1e6
+			}
+			jpegAvgKB := 0.0
+			if dEnc > 0 {
+				jpegAvgKB = float64(dEncBytes) / float64(dEnc) / 1024.0
+			}
+			copyAvgUs := 0.0
+			if dCopyCnt > 0 {
+				copyAvgUs = float64(dCopyNs) / float64(dCopyCnt) / 1e3
+			}
+			mbpsVid := float64(dSentVB) * 8.0 / dt / 1e6
+			mbpsAud := float64(dSentAB) * 8.0 / dt / 1e6
+			if mbpsAud == 0 && dAudBytes > 0 {
+				mbpsAud = float64(dAudBytes) * 8.0 / dt / 1e6
+			}
+
+			payload := map[string]any{
+				"role":            "sender",
+				"dt_s":            round2(dt),
+				"fps_in":          round1(float64(dSub) / dt),
+				"fps_enc":         round1(float64(dEnc) / dt),
+				"fps_emit":        round1(float64(dEmit) / dt),
+				"enc_avg_ms":      round2(encAvgMs),
+				"enc_max_ms":      round2(float64(maxEncNs) / 1e6),
+				"raw_copy_avg_us": round1(copyAvgUs),
+				"raw_copy_max_us": round1(float64(maxCopyNs) / 1e3),
+				"jpeg_avg_kb":     round1(jpegAvgKB),
+				"jpeg_max_kb":     round1(float64(maxJpegB) / 1024.0),
+				"mbps_video":      round2(mbpsVid),
+				"mbps_audio":      round2(mbpsAud),
+				"audio_pkts":      dAudPkts,
+				"enc_drops":       enc.Dropped,
+				"enc_errs":        enc.EncodeErrors,
+				"enc_q_depth":     enc.QueueDepth,
+				"enc_q_peak":      enc.PeakQueueDepth,
+				"enc_in_flight":   enc.InFlight,
+				"send_clients":    snd.ActiveClients,
+				"send_q_peak":     snd.PeakQueueDepth,
+				"send_bytes_peak": snd.PeakQueueBytes,
+				"send_drop_v":     snd.DroppedVideo,
+				"send_drop_a":     snd.DroppedAudio,
+				"send_errs":       snd.WriteErrors,
+				"quality":         h.cachedQuality.Load(),
+				"res":             fmt.Sprintf("%dx%d", h.lastW.Load(), h.lastH.Load()),
+				"fmt":             videoFormatLabel(C.enum_video_format(h.lastFmt.Load())),
+				"goroutines":      mem.goroutines,
+				"go_heap_mb":      round2(float64(mem.heapBytes) / (1024 * 1024)),
+				"go_sys_mb":       round2(float64(mem.sysBytes) / (1024 * 1024)),
+				"go_alloc_mb_s":   round2(float64(dAlloc) / dt / (1024 * 1024)),
+				"gc_cycles":       mem.gcCycles,
+			}
+			return marshalDiagStats(payload)
+		})
+	}
+
 	return C.uintptr_t(cgo.NewHandle(h))
 }
 
@@ -83,6 +196,7 @@ func output_create(settings *C.obs_data_t, output *C.obs_output_t) C.uintptr_t {
 func output_destroy(data C.uintptr_t) {
 	h := cgo.Handle(data).Value().(*teleportOutput)
 
+	h.diag.Stop()
 	h.stop()
 	h.enc.Stop()
 	cgo.Handle(data).Delete()
@@ -193,12 +307,22 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 		format = C.VIDEO_FORMAT_I420
 	}
 
+	var copyStart time.Time
+	diagOn := h.diag != nil
+	if diagOn {
+		copyStart = time.Now()
+	}
 	if format == C.VIDEO_FORMAT_NV12 {
 		w := int(C.obs_output_get_width(h.output))
 		ht := int(C.obs_output_get_height(h.output))
 		s0 := int(frame.linesize[0])
 		s1 := int(frame.linesize[1])
 		ch := (ht + 1) / 2
+		if diagOn {
+			h.lastW.Store(int32(w))
+			h.lastH.Store(int32(ht))
+			h.lastFmt.Store(int32(format))
+		}
 		if frame.data[0] != nil && frame.data[1] != nil && w > 0 && ht > 0 && s0 >= w && s1 >= ((w+1)/2)*2 {
 			p.StageNV12(
 				w, ht,
@@ -207,7 +331,20 @@ func output_raw_video(data C.uintptr_t, frame *C.struct_video_data) {
 			)
 		}
 	} else {
-		p.ToImage(C.obs_output_get_width(h.output), C.obs_output_get_height(h.output), format, frame.data)
+		w := C.obs_output_get_width(h.output)
+		ht := C.obs_output_get_height(h.output)
+		if diagOn {
+			h.lastW.Store(int32(w))
+			h.lastH.Store(int32(ht))
+			h.lastFmt.Store(int32(format))
+		}
+		p.ToImage(w, ht, format, frame.data)
+	}
+	if diagOn {
+		ns := time.Since(copyStart).Nanoseconds()
+		h.rawCopyNs.Add(ns)
+		h.rawCopyCount.Add(1)
+		atomicStoreMaxInt64(&h.rawCopyMaxNs, ns)
 	}
 	if !p.hasFrame() {
 		p.releaseBuffers(h.pool)
@@ -236,7 +373,12 @@ func output_raw_audio(data C.uintptr_t, frames *C.struct_audio_data) {
 		},
 	}
 
-	h.SenderSendPacket(p.ToWAVEPooled(info, frames.frames, frames.data, h.audioPool))
+	pkt := p.ToWAVEPooled(info, frames.frames, frames.data, h.audioPool)
+	if h.diag != nil {
+		h.audioPkts.Add(1)
+		h.audioBytes.Add(uint64(len(pkt.data)))
+	}
+	h.SenderSendPacket(pkt)
 }
 
 //export output_get_dropped_frames

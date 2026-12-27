@@ -63,6 +63,8 @@ func defaultSenderConfig() senderConfig {
 type senderStats struct {
 	SentVideo      uint64
 	SentAudio      uint64
+	SentVideoBytes uint64
+	SentAudioBytes uint64
 	DroppedVideo   uint64
 	DroppedAudio   uint64
 	WriteErrors    uint64
@@ -142,6 +144,8 @@ type senderClient struct {
 
 	sentVideo      atomic.Uint64
 	sentAudio      atomic.Uint64
+	sentVideoBytes atomic.Uint64
+	sentAudioBytes atomic.Uint64
 	droppedVideo   atomic.Uint64
 	droppedAudio   atomic.Uint64
 	writeErrors    atomic.Uint64
@@ -392,6 +396,7 @@ func (s *Sender) SenderAdd(c net.Conn) {
 				break
 			}
 			_ = c.SetWriteDeadline(time.Now().Add(cfg.WriteTimeout))
+			pktLen := uint64(len(pkt.data))
 			_, err := c.Write(pkt.data)
 			isAudio := pkt.isAudio
 			pkt.release()
@@ -409,8 +414,10 @@ func (s *Sender) SenderAdd(c net.Conn) {
 			}
 			if isAudio {
 				cl.sentAudio.Add(1)
+				cl.sentAudioBytes.Add(pktLen)
 			} else {
 				cl.sentVideo.Add(1)
+				cl.sentVideoBytes.Add(pktLen)
 			}
 		}
 	}()
@@ -419,6 +426,8 @@ func (s *Sender) SenderAdd(c net.Conn) {
 func (s *Sender) foldClientStatsLocked(cl *senderClient) {
 	s.stats.SentVideo += cl.sentVideo.Load()
 	s.stats.SentAudio += cl.sentAudio.Load()
+	s.stats.SentVideoBytes += cl.sentVideoBytes.Load()
+	s.stats.SentAudioBytes += cl.sentAudioBytes.Load()
 	s.stats.DroppedVideo += cl.droppedVideo.Load()
 	s.stats.DroppedAudio += cl.droppedAudio.Load()
 	s.stats.WriteErrors += cl.writeErrors.Load()
@@ -467,6 +476,8 @@ func (s *Sender) SenderStats() senderStats {
 	for _, cl := range s.conns {
 		out.SentVideo += cl.sentVideo.Load()
 		out.SentAudio += cl.sentAudio.Load()
+		out.SentVideoBytes += cl.sentVideoBytes.Load()
+		out.SentAudioBytes += cl.sentAudioBytes.Load()
 		out.DroppedVideo += cl.droppedVideo.Load()
 		out.DroppedAudio += cl.droppedAudio.Load()
 		out.WriteErrors += cl.writeErrors.Load()

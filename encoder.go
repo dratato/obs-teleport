@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -116,7 +117,10 @@ type encodePipeline struct {
 	wakeMu    sync.Mutex
 	wakeTimer *time.Timer
 
-	stats encoderStats
+	stats                encoderStats
+	encodedBytes         atomic.Uint64
+	intervalMaxEncodeNs  atomic.Int64
+	intervalMaxJpegBytes atomic.Int64
 }
 
 func newEncodePipeline(cfg encoderConfig, inPool, outPool *Pool, newEncoder func() frameEncoder, emitFn func(*sendPacket), logFn func(int, string)) *encodePipeline {
@@ -283,6 +287,10 @@ func (ep *encodePipeline) Stats() encoderStats {
 	s.QueueDepth = len(ep.queue)
 	s.InFlight = ep.inFlight
 	return s
+}
+
+func (ep *encodePipeline) takeDiagInterval() (maxEncodeNs int64, maxJpegBytes int64, encodedBytes uint64) {
+	return ep.intervalMaxEncodeNs.Swap(0), ep.intervalMaxJpegBytes.Swap(0), ep.encodedBytes.Load()
 }
 
 func (ep *encodePipeline) findEvictLocked() int {
@@ -480,7 +488,10 @@ func (ep *encodePipeline) workerLoop() {
 		// Replace raw byte accounting with actual compressed packet size.
 		ep.queuedBytes -= job.rawBytes
 		if encoded != nil {
-			job.rawBytes = int64(len(encoded.data))
+			n := int64(len(encoded.data))
+			job.rawBytes = n
+			ep.encodedBytes.Add(uint64(n))
+			atomicStoreMaxInt64(&ep.intervalMaxJpegBytes, n)
 		} else {
 			job.rawBytes = 0
 		}
@@ -494,6 +505,7 @@ func (ep *encodePipeline) workerLoop() {
 			if ns > ep.stats.MaxEncodeNs {
 				ep.stats.MaxEncodeNs = ns
 			}
+			atomicStoreMaxInt64(&ep.intervalMaxEncodeNs, ns)
 		}
 		ep.cond.Broadcast()
 		ep.mu.Unlock()

@@ -44,6 +44,7 @@ import (
 	"sort"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unsafe"
 )
@@ -57,14 +58,19 @@ type teleportSource struct {
 	sync.Mutex
 	sync.WaitGroup
 	Discoverer
-	done     chan any
-	services map[string]Peer
-	source   *C.obs_source_t
-	frame    *C.struct_obs_source_frame2
-	audio    *C.struct_obs_source_audio
-	pool     *Pool
-	readPool *Pool
-	rx       *receiver
+	done       chan any
+	services   map[string]Peer
+	source     *C.obs_source_t
+	frame      *C.struct_obs_source_frame2
+	audio      *C.struct_obs_source_audio
+	pool       *Pool
+	readPool   *Pool
+	rx         *receiver
+	diag       *diagLoop
+	videoBytes atomic.Uint64
+	audioBytes atomic.Uint64
+	lastW      atomic.Int32
+	lastH      atomic.Int32
 }
 
 var (
@@ -109,6 +115,91 @@ func source_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
 	)
 	h.rx.Start()
 
+	if isDiagEnabled() {
+		var (
+			prevRX       receiverStats
+			prevMem      = readGoMemSnap()
+			prevVidBytes uint64
+			prevAudBytes uint64
+		)
+		h.diag = startDiagLoop(defaultDiagInterval, func(dt float64) string {
+			rx := h.rx.Stats()
+			maxDecNs := h.rx.takeIntervalMaxDecodeNs()
+			mem := readGoMemSnap()
+			curVB := h.videoBytes.Load()
+			curAB := h.audioBytes.Load()
+
+			dRxV := rx.ReceivedVideo - prevRX.ReceivedVideo
+			dDecV := rx.DecodedVideo - prevRX.DecodedVideo
+			dDelivV := rx.DeliveredVideo - prevRX.DeliveredVideo
+			dRxA := rx.ReceivedAudio - prevRX.ReceivedAudio
+			dDelivA := rx.DeliveredAudio - prevRX.DeliveredAudio
+			dDropV := rx.DroppedVideo - prevRX.DroppedVideo
+			dDropA := rx.DroppedAudio - prevRX.DroppedAudio
+			dDecNs := rx.TotalDecodeNs - prevRX.TotalDecodeNs
+			dVB := curVB - prevVidBytes
+			dAB := curAB - prevAudBytes
+			dAlloc := mem.allocBytes - prevMem.allocBytes
+
+			prevRX = rx
+			prevVidBytes = curVB
+			prevAudBytes = curAB
+			prevMem = mem
+
+			if dRxV == 0 && dRxA == 0 && dDelivV == 0 && dDropV == 0 && dDropA == 0 {
+				return ""
+			}
+
+			decAvgMs := 0.0
+			if dDecV > 0 {
+				decAvgMs = float64(dDecNs) / float64(dDecV) / 1e6
+			}
+			jpegAvgKB := 0.0
+			if dRxV > 0 {
+				jpegAvgKB = float64(dVB) / float64(dRxV) / 1024.0
+			}
+			avDeltaMs := 0.0
+			if rx.HasVideoRelTS && rx.HasAudioRelTS {
+				avDeltaMs = float64(int64(rx.LastVideoRelTS)-int64(rx.LastAudioRelTS)) / 1e6
+			}
+
+			payload := map[string]any{
+				"role":            "receiver",
+				"dt_s":            round2(dt),
+				"fps_rx":          round1(float64(dRxV) / dt),
+				"fps_dec":         round1(float64(dDecV) / dt),
+				"fps_deliv":       round1(float64(dDelivV) / dt),
+				"rx_drop_v":       rx.DroppedVideo,
+				"rx_drop_a":       rx.DroppedAudio,
+				"rx_dec_errs":     rx.DecodeErrors,
+				"rx_q_depth":      rx.QueueDepth,
+				"rx_q_peak":       rx.PeakQueueDepth,
+				"rx_q_bytes":      rx.QueueBytes,
+				"rx_q_bytes_peak": rx.PeakQueueBytes,
+				"rx_q_span_ms":    round1(float64(rx.QueueSpan) / 1e6),
+				"rx_in_flight":    rx.InFlight,
+				"rx_dec_avg_ms":   round2(decAvgMs),
+				"rx_dec_max_ms":   round2(float64(maxDecNs) / 1e6),
+				"jpeg_avg_kb":     round1(jpegAvgKB),
+				"mbps_video":      round2(float64(dVB) * 8.0 / dt / 1e6),
+				"mbps_audio":      round2(float64(dAB) * 8.0 / dt / 1e6),
+				"audio_rx":        dRxA,
+				"audio_deliv":     dDelivA,
+				"av_delta_ms":     round1(avDeltaMs),
+				"ts_resets":       rx.TimestampResets,
+				"recoveries":      rx.QueueRecoveries,
+				"reconnects":      rx.Reconnects,
+				"res":             fmt.Sprintf("%dx%d", h.lastW.Load(), h.lastH.Load()),
+				"goroutines":      mem.goroutines,
+				"go_heap_mb":      round2(float64(mem.heapBytes) / (1024 * 1024)),
+				"go_sys_mb":       round2(float64(mem.sysBytes) / (1024 * 1024)),
+				"go_alloc_mb_s":   round2(float64(dAlloc) / dt / (1024 * 1024)),
+				"gc_cycles":       mem.gcCycles,
+			}
+			return marshalDiagStats(payload)
+		})
+	}
+
 	h.Add(1)
 	go h.sourceLoop()
 
@@ -119,6 +210,7 @@ func source_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
 func source_destroy(data C.uintptr_t) {
 	h := cgo.Handle(data).Value().(*teleportSource)
 
+	h.diag.Stop()
 	h.done <- nil
 	h.Wait()
 
@@ -278,6 +370,10 @@ func (t *teleportSource) deliverPacket(p *Packet) {
 		if len(img.Y) == 0 || len(img.Cb) == 0 || len(img.Cr) == 0 {
 			return
 		}
+		if t.diag != nil {
+			t.lastW.Store(int32(img.Bounds().Dx()))
+			t.lastH.Store(int32(img.Bounds().Dy()))
+		}
 
 		t.frame.linesize[0] = C.uint(img.YStride)
 		t.frame.linesize[1] = C.uint(img.CStride)
@@ -317,6 +413,10 @@ func (t *teleportSource) deliverPacket(p *Packet) {
 	case *image.RGBA:
 		if len(img.Pix) == 0 {
 			return
+		}
+		if t.diag != nil {
+			t.lastW.Store(int32(img.Bounds().Dx()))
+			t.lastH.Store(int32(img.Bounds().Dy()))
 		}
 
 		t.frame.linesize[0] = C.uint(img.Stride)
@@ -516,6 +616,13 @@ func (h *teleportSource) sourceLoop() {
 					if err != nil {
 						p.releaseReadBuffer()
 						break
+					}
+				}
+				if h.diag != nil {
+					if p.IsAudio {
+						h.audioBytes.Add(uint64(len(p.Buffer)))
+					} else {
+						h.videoBytes.Add(uint64(len(p.Buffer)))
 					}
 				}
 

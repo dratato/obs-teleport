@@ -25,6 +25,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -186,7 +187,8 @@ type receiver struct {
 	wakeMu    sync.Mutex
 	wakeTimer *time.Timer
 
-	stats receiverStats
+	stats               receiverStats
+	intervalMaxDecodeNs atomic.Int64
 }
 
 func newReceiver(cfg receiverConfig, pool *Pool, newDecoder func() receiverDecoder, deliverFn func(*Packet), resetFn func(), logFn func(int, string)) *receiver {
@@ -440,6 +442,10 @@ func (r *receiver) clearRelTSLocked() {
 	r.lastAudioRelTS = 0
 	r.hasVideoRelTS = false
 	r.hasAudioRelTS = false
+}
+
+func (r *receiver) takeIntervalMaxDecodeNs() int64 {
+	return r.intervalMaxDecodeNs.Swap(0)
 }
 
 func (r *receiver) wakeAfter(d time.Duration) {
@@ -893,6 +899,7 @@ func (r *receiver) workerLoop() {
 			if ns > r.stats.MaxDecodeNs {
 				r.stats.MaxDecodeNs = ns
 			}
+			atomicStoreMaxInt64(&r.intervalMaxDecodeNs, ns)
 		}
 
 		var warnMsg string
