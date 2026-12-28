@@ -22,6 +22,7 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -41,16 +42,29 @@ func TestDiagHelpers(t *testing.T) {
 		t.Fatalf("unexpected Go memory snapshot: %+v", snap)
 	}
 
+	diagSeq.Store(0)
 	line := marshalDiagStats(map[string]any{"role": "sender", "fps_in": 60.0})
-	if !strings.HasPrefix(line, "stats ") {
-		t.Fatalf("expected 'stats ' prefix, got %q", line)
+	if !strings.HasPrefix(line, "stats #1 ") {
+		t.Fatalf("expected 'stats #1 ' prefix, got %q", line)
 	}
 	var parsed map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "stats ")), &parsed); err != nil {
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line, "stats #1 ")), &parsed); err != nil {
 		t.Fatalf("invalid stats JSON: %v", err)
 	}
-	if parsed["role"] != "sender" {
-		t.Fatalf("unexpected role field: %v", parsed["role"])
+	if parsed["role"] != "sender" || parsed["seq"] != float64(1) {
+		t.Fatalf("unexpected stats fields: role=%v seq=%v", parsed["role"], parsed["seq"])
+	}
+	line2 := marshalDiagStats(map[string]any{"role": "sender", "fps_in": 60.0})
+	wantPrefix2 := fmt.Sprintf("stats #%d ", 2)
+	if !strings.HasPrefix(line2, wantPrefix2) {
+		t.Fatalf("expected %q prefix, got %q", wantPrefix2, line2)
+	}
+	var parsed2 map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimPrefix(line2, wantPrefix2)), &parsed2); err != nil {
+		t.Fatalf("invalid second stats JSON: %v", err)
+	}
+	if parsed2["seq"] != float64(2) {
+		t.Fatalf("expected seq=2, got %v", parsed2["seq"])
 	}
 
 	ep := newEncodePipeline(defaultEncoderConfig(), nil, nil, nil, nil, nil)

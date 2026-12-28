@@ -26,6 +26,7 @@ package main
 import "C"
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"runtime"
@@ -103,14 +104,15 @@ func readGoMemSnap() goMemSnap {
 }
 
 func marshalDiagStats(v any) string {
+	seq := diagSeq.Add(1)
 	if m, ok := v.(map[string]any); ok {
-		m["seq"] = diagSeq.Add(1)
+		m["seq"] = seq
 	}
 	b, err := json.Marshal(v)
 	if err != nil {
 		return ""
 	}
-	return "stats " + string(b)
+	return fmt.Sprintf("stats #%d %s", seq, b)
 }
 
 type diagLoop struct {
