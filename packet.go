@@ -45,16 +45,19 @@ import (
 )
 
 const (
-	maxJPEGDimension     = 16384
-	maxDecodedFrameBytes = 128 * 1024 * 1024
-	jpegWireHeaderBytes  = 16 + 88 // Header (16) + ImageHeader (88)
-	waveWireHeaderBytes  = 16 + 16 // Header (16) + WaveHeader (16)
+	maxJPEGDimension      = 16384
+	maxDecodedFrameBytes  = 128 * 1024 * 1024
+	defaultMaxReadBufCap  = 1 * 1024 * 1024
+	defaultMaxAudioBufCap = 64 * 1024
+	jpegWireHeaderBytes   = 16 + 88 // Header (16) + ImageHeader (88)
+	waveWireHeaderBytes   = 16 + 16 // Header (16) + WaveHeader (16)
 )
 
 type tjEncoder struct {
-	ctx       C.tjhandle
-	cbScratch []byte
-	crScratch []byte
+	ctx         C.tjhandle
+	cbScratch   []byte
+	crScratch   []byte
+	jpegScratch []byte
 }
 
 func newTJEncoder() *tjEncoder {
@@ -80,13 +83,15 @@ func (e *tjEncoder) Close() {
 	}
 	e.cbScratch = nil
 	e.crScratch = nil
+	e.jpegScratch = nil
 }
 
 func (e *tjEncoder) reset() {
 	e.Close()
 }
 
-// Encode compresses a packet frame (staged NV12, YCbCr, or RGBA) directly into a pooled wire-format sendPacket with zero extra JPEG copy.
+// Encode compresses a packet frame into a per-worker scratch buffer and copies only the
+// actual compressed JPEG payload into outPool so pooled send buffers stay compact.
 func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 	if !p.hasFrame() {
 		return nil, errors.New("nil packet or image")
@@ -107,33 +112,14 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 		size    C.size_t
 		tmp     *C.uchar
 		pinner  runtime.Pinner
-		outBuf  *bytes.Buffer
-		wireBuf []byte
 	)
 
-	releaseOnErr := func() {
-		if outBuf != nil && outPool != nil {
-			outPool.Put(outBuf)
+	ensureScratch := func(n int) {
+		if cap(e.jpegScratch) < n {
+			e.jpegScratch = make([]byte, n)
 		}
-	}
-
-	writeHeaders := func(payloadSize int32) {
-		copy(wireBuf[0:4], []byte{'J', 'P', 'E', 'G'})
-		binary.LittleEndian.PutUint64(wireBuf[4:12], p.Header.Timestamp)
-		binary.LittleEndian.PutUint32(wireBuf[12:16], uint32(payloadSize))
-		off := 16
-		for _, v := range p.ImageHeader.ColorMatrix {
-			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
-			off += 4
-		}
-		for _, v := range p.ImageHeader.ColorRangeMin {
-			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
-			off += 4
-		}
-		for _, v := range p.ImageHeader.ColorRangeMax {
-			binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
-			off += 4
-		}
+		tmp = (*C.uchar)(&e.jpegScratch[0])
+		size = C.size_t(n)
 	}
 
 	compressYUVPlanes := func(w, h int, subsampling C.int, y []byte, yStride int, cb []byte, cbStride int, cr []byte, crStride int) error {
@@ -149,13 +135,7 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 			return errors.New("invalid jpeg output buffer size")
 		}
 
-		outBuf = outPool.Get().(*bytes.Buffer)
-		totalCap := jpegWireHeaderBytes + int(maxJPEG)
-		outBuf.Grow(totalCap)
-		wireBuf = outBuf.Bytes()[:totalCap]
-
-		size = maxJPEG
-		tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
+		ensureScratch(int(maxJPEG))
 		pinner.Pin(tmp)
 		rc := C.tj3_compress_from_yuv_planes(
 			e.ctx,
@@ -169,7 +149,6 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 		if rc != 0 {
 			msg := C.GoString(C.tj3GetErrorStr(e.ctx))
 			e.reset()
-			releaseOnErr()
 			return fmt.Errorf("jpeg yuv compress failed: %s", msg)
 		}
 		return nil
@@ -234,13 +213,7 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 				return nil, errors.New("invalid jpeg output buffer size")
 			}
 
-			outBuf = outPool.Get().(*bytes.Buffer)
-			totalCap := jpegWireHeaderBytes + int(maxJPEG)
-			outBuf.Grow(totalCap)
-			wireBuf = outBuf.Bytes()[:totalCap]
-
-			size = maxJPEG
-			tmp = (*C.uchar)(&wireBuf[jpegWireHeaderBytes])
+			ensureScratch(int(maxJPEG))
 			pinner.Pin(tmp)
 			// Preserve upstream TJPF_BGRX wire byte order for compatibility with existing receivers.
 			rc := C.tj3Compress8(e.ctx, (*C.uchar)(&img.Pix[0]), C.int(img.Rect.Dx()), 0, C.int(img.Rect.Dy()), C.TJPF_BGRX, &tmp, &size)
@@ -248,7 +221,6 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 			if rc != 0 {
 				msg := C.GoString(C.tj3GetErrorStr(e.ctx))
 				e.reset()
-				releaseOnErr()
 				return nil, fmt.Errorf("jpeg rgb compress failed: %s", msg)
 			}
 		default:
@@ -256,11 +228,35 @@ func (e *tjEncoder) Encode(p *Packet, outPool *Pool) (*sendPacket, error) {
 		}
 	}
 
+	payloadLen := int(size)
+	totalLen := jpegWireHeaderBytes + payloadLen
 	p.Header.Type = [4]byte{'J', 'P', 'E', 'G'}
-	p.Header.Size = int32(size)
-	writeHeaders(int32(size))
+	p.Header.Size = int32(payloadLen)
 
-	return newPooledSendPacket(outBuf, jpegWireHeaderBytes+int(size), false, outPool), nil
+	outBuf := outPool.Get().(*bytes.Buffer)
+	outBuf.Reset()
+	outBuf.Grow(totalLen)
+	wireBuf := outBuf.Bytes()[:totalLen]
+
+	copy(wireBuf[0:4], []byte{'J', 'P', 'E', 'G'})
+	binary.LittleEndian.PutUint64(wireBuf[4:12], p.Header.Timestamp)
+	binary.LittleEndian.PutUint32(wireBuf[12:16], uint32(payloadLen))
+	off := 16
+	for _, v := range p.ImageHeader.ColorMatrix {
+		binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+		off += 4
+	}
+	for _, v := range p.ImageHeader.ColorRangeMin {
+		binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+		off += 4
+	}
+	for _, v := range p.ImageHeader.ColorRangeMax {
+		binary.LittleEndian.PutUint32(wireBuf[off:off+4], math.Float32bits(v))
+		off += 4
+	}
+	copy(wireBuf[jpegWireHeaderBytes:totalLen], e.jpegScratch[:payloadLen])
+
+	return newPooledSendPacket(outBuf, totalLen, false, outPool), nil
 }
 
 type nv12Frame struct {
@@ -282,6 +278,8 @@ type Packet struct {
 	ImageBuffer    *bytes.Buffer
 
 	nv12            nv12Frame
+	readBuffer      *bytes.Buffer
+	readPool        *Pool
 	state           packetState
 	gen             uint64
 	enqueuedAt      time.Time
@@ -315,6 +313,18 @@ func (p *Packet) frameBytes() int64 {
 	}
 }
 
+func (p *Packet) releaseReadBuffer() {
+	if p == nil {
+		return
+	}
+	if p.readBuffer != nil && p.readPool != nil {
+		p.readPool.Put(p.readBuffer)
+	}
+	p.readBuffer = nil
+	p.readPool = nil
+	p.Buffer = nil
+}
+
 func (p *Packet) releaseBuffers(pool *Pool) {
 	if p == nil {
 		return
@@ -324,7 +334,7 @@ func (p *Packet) releaseBuffers(pool *Pool) {
 	}
 	p.ImageBuffer = nil
 	p.Image = nil
-	p.Buffer = nil
+	p.releaseReadBuffer()
 	p.nv12 = nv12Frame{}
 	p.compressedBytes = 0
 	p.decodedBytes = 0
@@ -818,11 +828,8 @@ func (p *Packet) ToImage(w C.uint32_t, h C.uint32_t, format C.enum_video_format,
 	return
 }
 
-func (p *Packet) ToWAVE(info *C.struct_audio_output_info, frames C.uint32_t, data [C.MAX_AUDIO_CHANNELS]*C.uint8_t) {
-	var (
-		bytesPerSample int
-		format         C.enum_video_format
-	)
+func (p *Packet) prepareWAVE(info *C.struct_audio_output_info, frames C.uint32_t) (bytesPerSample int, totalLen int) {
+	var format C.enum_video_format
 
 	switch info.format {
 	case C.AUDIO_FORMAT_U8BIT:
@@ -860,16 +867,19 @@ func (p *Packet) ToWAVE(info *C.struct_audio_output_info, frames C.uint32_t, dat
 		Frames:     int32(frames),
 	}
 
-	p.Buffer = make([]byte, waveWireHeaderBytes+int(p.Header.Size))
-	copy(p.Buffer[0:4], []byte{'W', 'A', 'V', 'E'})
-	binary.LittleEndian.PutUint64(p.Buffer[4:12], p.Header.Timestamp)
-	binary.LittleEndian.PutUint32(p.Buffer[12:16], uint32(p.Header.Size))
-	binary.LittleEndian.PutUint32(p.Buffer[16:20], uint32(p.WaveHeader.Format))
-	binary.LittleEndian.PutUint32(p.Buffer[20:24], uint32(p.WaveHeader.SampleRate))
-	binary.LittleEndian.PutUint32(p.Buffer[24:28], uint32(p.WaveHeader.Speakers))
-	binary.LittleEndian.PutUint32(p.Buffer[28:32], uint32(p.WaveHeader.Frames))
+	return bytesPerSample, waveWireHeaderBytes + int(p.Header.Size)
+}
 
-	wave := p.Buffer[waveWireHeaderBytes:]
+func (p *Packet) writeWAVEInto(dst []byte, info *C.struct_audio_output_info, frames C.uint32_t, bytesPerSample int, data [C.MAX_AUDIO_CHANNELS]*C.uint8_t) {
+	copy(dst[0:4], []byte{'W', 'A', 'V', 'E'})
+	binary.LittleEndian.PutUint64(dst[4:12], p.Header.Timestamp)
+	binary.LittleEndian.PutUint32(dst[12:16], uint32(p.Header.Size))
+	binary.LittleEndian.PutUint32(dst[16:20], uint32(p.WaveHeader.Format))
+	binary.LittleEndian.PutUint32(dst[20:24], uint32(p.WaveHeader.SampleRate))
+	binary.LittleEndian.PutUint32(dst[24:28], uint32(p.WaveHeader.Speakers))
+	binary.LittleEndian.PutUint32(dst[28:32], uint32(p.WaveHeader.Frames))
+
+	wave := dst[waveWireHeaderBytes:]
 
 	switch info.format {
 	case C.AUDIO_FORMAT_32BIT_PLANAR:
@@ -917,4 +927,20 @@ func (p *Packet) ToWAVE(info *C.struct_audio_output_info, frames C.uint32_t, dat
 	default:
 		copy(wave, unsafe.Slice((*byte)(data[0]), len(wave)))
 	}
+}
+
+func (p *Packet) ToWAVE(info *C.struct_audio_output_info, frames C.uint32_t, data [C.MAX_AUDIO_CHANNELS]*C.uint8_t) {
+	bps, totalLen := p.prepareWAVE(info, frames)
+	p.Buffer = make([]byte, totalLen)
+	p.writeWAVEInto(p.Buffer, info, frames, bps, data)
+}
+
+func (p *Packet) ToWAVEPooled(info *C.struct_audio_output_info, frames C.uint32_t, data [C.MAX_AUDIO_CHANNELS]*C.uint8_t, pool *Pool) *sendPacket {
+	bps, totalLen := p.prepareWAVE(info, frames)
+	buf := pool.Get().(*bytes.Buffer)
+	buf.Reset()
+	buf.Grow(totalLen)
+	dst := buf.Bytes()[:totalLen]
+	p.writeWAVEInto(dst, info, frames, bps, data)
+	return newPooledSendPacket(buf, totalLen, true, pool)
 }

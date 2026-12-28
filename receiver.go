@@ -117,6 +117,10 @@ type receiverStats struct {
 	InFlight        int
 	TotalDecodeNs   int64
 	MaxDecodeNs     int64
+	LastVideoRelTS  uint64
+	LastAudioRelTS  uint64
+	HasVideoRelTS   bool
+	HasAudioRelTS   bool
 }
 
 type receiverDecoder interface {
@@ -151,6 +155,10 @@ type receiver struct {
 	offset          uint64
 	lastDeliveredTS uint64
 	hasDelivered    bool
+	lastVideoRelTS  uint64
+	lastAudioRelTS  uint64
+	hasVideoRelTS   bool
+	hasAudioRelTS   bool
 
 	overloadActive       bool
 	overloadStart        time.Time
@@ -278,6 +286,7 @@ func (r *receiver) Reset(audioAndVideo bool, countReconnect bool) {
 	r.offset = 0
 	r.lastDeliveredTS = 0
 	r.hasDelivered = false
+	r.clearRelTSLocked()
 	r.hasEpochFloor = false
 	r.epochFloorTS = 0
 	r.lastTSResetTime = time.Time{}
@@ -353,6 +362,7 @@ func (r *receiver) Enqueue(p *Packet) {
 		r.isStart = true
 		r.offset = 0
 		r.hasDelivered = false
+		r.clearRelTSLocked()
 		if isForward {
 			margin := uint64(defaultForwardEpochMargin)
 			if p.Header.Timestamp > margin {
@@ -418,7 +428,18 @@ func (r *receiver) Stats() receiverStats {
 	s.QueueBytes = r.queuedBytes
 	s.QueueSpan = r.mediaSpanLocked()
 	s.InFlight = r.inFlight
+	s.LastVideoRelTS = r.lastVideoRelTS
+	s.LastAudioRelTS = r.lastAudioRelTS
+	s.HasVideoRelTS = r.hasVideoRelTS
+	s.HasAudioRelTS = r.hasAudioRelTS
 	return s
+}
+
+func (r *receiver) clearRelTSLocked() {
+	r.lastVideoRelTS = 0
+	r.lastAudioRelTS = 0
+	r.hasVideoRelTS = false
+	r.hasAudioRelTS = false
 }
 
 func (r *receiver) wakeAfter(d time.Duration) {
@@ -861,7 +882,7 @@ func (r *receiver) workerLoop() {
 		// Release compressed JPEG bytes immediately once decoded.
 		r.queuedBytes -= p.compressedBytes
 		p.compressedBytes = 0
-		p.Buffer = nil
+		p.releaseReadBuffer()
 		p.decodedBytes = decodedBytes
 		r.queuedBytes += p.decodedBytes
 		p.state = stateReady
@@ -998,6 +1019,7 @@ func (r *receiver) deliveryLoop() {
 				if r.offset-head.Header.Timestamp > uint64(r.cfg.MaxTimestampJump) {
 					r.offset = head.Header.Timestamp
 					r.lastDeliveredTS = head.Header.Timestamp
+					r.clearRelTSLocked()
 					r.resetPending = true
 					r.stats.TimestampResets++
 					continue
@@ -1014,8 +1036,12 @@ func (r *receiver) deliveryLoop() {
 			r.hasDelivered = true
 			if p.IsAudio {
 				r.stats.DeliveredAudio++
+				r.lastAudioRelTS = p.relTimestamp
+				r.hasAudioRelTS = true
 			} else {
 				r.stats.DeliveredVideo++
+				r.lastVideoRelTS = p.relTimestamp
+				r.hasVideoRelTS = true
 			}
 			if r.overloadActive && !r.isOverBudgetLocked(now) && r.mediaSpanLocked() <= r.cfg.TargetRecoveryDur {
 				logMsg = r.finishOverloadLocked(now, "normal")

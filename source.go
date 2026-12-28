@@ -31,6 +31,7 @@ package main
 //
 import "C"
 import (
+	"bytes"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -62,6 +63,7 @@ type teleportSource struct {
 	frame    *C.struct_obs_source_frame2
 	audio    *C.struct_obs_source_audio
 	pool     *Pool
+	readPool *Pool
 	rx       *receiver
 }
 
@@ -86,6 +88,7 @@ func source_get_name(type_data C.uintptr_t) *C.char {
 //export source_create
 func source_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
 	pool := NewBoundedPool(10, defaultMaxPoolBufferSize)
+	readPool := NewBoundedPool(96, defaultMaxReadBufCap)
 	h := &teleportSource{
 		done:     make(chan any),
 		services: map[string]Peer{},
@@ -93,6 +96,7 @@ func source_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
 		frame:    (*C.struct_obs_source_frame2)(C.bzalloc(C.sizeof_struct_obs_source_frame2)),
 		audio:    (*C.struct_obs_source_audio)(C.bzalloc(C.sizeof_struct_obs_source_audio)),
 		pool:     pool,
+		readPool: readPool,
 	}
 
 	h.rx = newReceiver(
@@ -500,11 +504,19 @@ func (h *teleportSource) sourceLoop() {
 					break
 				}
 
-				p.Buffer = make([]byte, p.Header.Size)
+				if p.Header.Size > 0 {
+					rb := h.readPool.Get().(*bytes.Buffer)
+					rb.Reset()
+					rb.Grow(int(p.Header.Size))
+					p.Buffer = rb.Bytes()[:int(p.Header.Size)]
+					p.readBuffer = rb
+					p.readPool = h.readPool
 
-				_, err := io.ReadFull(c, p.Buffer)
-				if err != nil {
-					break
+					_, err := io.ReadFull(c, p.Buffer)
+					if err != nil {
+						p.releaseReadBuffer()
+						break
+					}
 				}
 
 				h.rx.Enqueue(p)

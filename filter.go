@@ -49,6 +49,7 @@ type teleportFilter struct {
 	Sender
 	pool            *Pool
 	outPool         *Pool
+	audioPool       *Pool
 	enc             *encodePipeline
 	done            chan any
 	filter          *C.obs_source_t
@@ -75,11 +76,13 @@ func filter_audio_get_name(type_data C.uintptr_t) *C.char {
 func filter_create(settings *C.obs_data_t, source *C.obs_source_t) C.uintptr_t {
 	inPool := NewBoundedPool(10, defaultMaxPoolBufferSize)
 	outPool := NewBoundedPool(24, defaultMaxSendBufCap)
+	audioPool := NewBoundedPool(96, defaultMaxAudioBufCap)
 	h := &teleportFilter{
-		done:    make(chan any),
-		filter:  source,
-		pool:    inPool,
-		outPool: outPool,
+		done:      make(chan any),
+		filter:    source,
+		pool:      inPool,
+		outPool:   outPool,
+		audioPool: audioPool,
 	}
 	h.enc = newEncodePipeline(
 		defaultEncoderConfig(),
@@ -241,9 +244,7 @@ func filter_audio(data C.uintptr_t, frames *C.struct_obs_audio_data) *C.struct_o
 		},
 	}
 
-	p.ToWAVE(info, frames.frames, frames.data)
-
-	h.SenderSendPacket(newOwnedSendPacket(p.Buffer, true))
+	h.SenderSendPacket(p.ToWAVEPooled(info, frames.frames, frames.data, h.audioPool))
 
 	return frames
 }

@@ -927,3 +927,115 @@ func TestReceiverTinyGapSkipsOverloadWarning(t *testing.T) {
 	}
 	mu.Unlock()
 }
+
+func TestReadBufferPoolReturnsOnDecodeAndDrop(t *testing.T) {
+	pool := NewBoundedPool(8, defaultMaxPoolBufferSize)
+	readPool := NewBoundedPool(8, defaultMaxReadBufCap)
+	cfg := defaultReceiverConfig()
+	cfg.MaxVideoPackets = 2
+	cfg.MaxAudioPackets = 4
+
+	var delivered atomic.Int32
+	rx := newReceiver(
+		cfg, pool,
+		func() receiverDecoder { return &fakeDecoder{} },
+		func(p *Packet) { delivered.Add(1) },
+		func() {},
+		nil,
+	)
+	rx.Reset(false, true)
+	rx.Start()
+	defer rx.Stop()
+
+	makePooledVideo := func(ts uint64) *Packet {
+		rb := readPool.Get().(*bytes.Buffer)
+		rb.Reset()
+		rb.Grow(1024)
+		p := &Packet{
+			Header:     Header{Type: [4]byte{'J', 'P', 'E', 'G'}, Timestamp: ts, Size: 1024},
+			Buffer:     rb.Bytes()[:1024],
+			readBuffer: rb,
+			readPool:   readPool,
+		}
+		return p
+	}
+	makePooledAudio := func(ts uint64) *Packet {
+		rb := readPool.Get().(*bytes.Buffer)
+		rb.Reset()
+		rb.Grow(256)
+		p := &Packet{
+			Header:     Header{Type: [4]byte{'W', 'A', 'V', 'E'}, Timestamp: ts, Size: 256},
+			IsAudio:    true,
+			Buffer:     rb.Bytes()[:256],
+			readBuffer: rb,
+			readPool:   readPool,
+		}
+		return p
+	}
+
+	// Pre-seed 1 buffer so we confirm the pool reuses and retains returned buffers.
+	for i := 0; i < 6; i++ {
+		rx.Enqueue(makePooledVideo(uint64(time.Duration(i+1) * 16 * time.Millisecond)))
+		rx.Enqueue(makePooledAudio(uint64(time.Duration(i+1) * 16 * time.Millisecond)))
+	}
+	waitForCondition(t, 2*time.Second, func() bool {
+		st := rx.Stats()
+		return st.QueueDepth == 0 && st.InFlight == 0
+	}, "pooled read buffers drained")
+
+	if len(readPool.c) == 0 {
+		t.Fatalf("expected returned buffers in readPool, got 0")
+	}
+	if delivered.Load() == 0 {
+		t.Fatalf("expected delivered packets > 0")
+	}
+}
+
+func TestReceiverResetsAVRelTSOnDiscontinuity(t *testing.T) {
+	clock := newFakeClock()
+	pool := NewBoundedPool(8, defaultMaxPoolBufferSize)
+	rx := newReceiver(
+		defaultReceiverConfig(), pool,
+		func() receiverDecoder { return &fakeDecoder{} },
+		func(p *Packet) {},
+		func() {},
+		nil,
+	)
+	rx.nowFn = clock.Now
+	rx.Reset(true, true)
+	rx.Start()
+	defer rx.Stop()
+
+	base := uint64(60 * time.Second)
+	rx.Enqueue(makeVideoPacket(base, 512, 1024))
+	rx.Enqueue(makeAudioPacket(base+uint64(10*time.Millisecond), 256))
+	rx.Enqueue(makeVideoPacket(base+uint64(16*time.Millisecond), 512, 1024))
+	rx.Enqueue(makeAudioPacket(base+uint64(30*time.Millisecond), 256))
+	clock.Advance(300 * time.Millisecond)
+	rx.mu.Lock()
+	rx.cond.Broadcast()
+	rx.mu.Unlock()
+	waitForCondition(t, time.Second, func() bool {
+		st := rx.Stats()
+		return st.HasVideoRelTS && st.HasAudioRelTS
+	}, "initial A/V relative timestamps recorded")
+
+	// Discontinuity jump (+10s) followed by only video must clear stale audio epoch timestamp.
+	prevDelivered := rx.Stats().DeliveredVideo
+	rx.Enqueue(makeVideoPacket(base+uint64(10*time.Second), 512, 1024))
+	rx.Enqueue(makeVideoPacket(base+uint64(10*time.Second+16*time.Millisecond), 512, 1024))
+	// Advance past AVSyncWait so video-only post-jump frame delivers without waiting for audio.
+	clock.Advance(300 * time.Millisecond)
+	rx.mu.Lock()
+	rx.cond.Broadcast()
+	rx.mu.Unlock()
+	waitForCondition(t, time.Second, func() bool {
+		st := rx.Stats()
+		return st.TimestampResets == 1 && st.DeliveredVideo > prevDelivered
+	}, "post-jump video delivered")
+
+	st := rx.Stats()
+	if !st.HasVideoRelTS || st.HasAudioRelTS {
+		t.Fatalf("expected HasVideoRelTS=true, HasAudioRelTS=false after reset, got video=%v audio=%v", st.HasVideoRelTS, st.HasAudioRelTS)
+	}
+}

@@ -42,6 +42,7 @@ type teleportOutput struct {
 	Sender
 	pool            *Pool
 	outPool         *Pool
+	audioPool       *Pool
 	enc             *encodePipeline
 	done            chan any
 	output          *C.obs_output_t
@@ -58,10 +59,12 @@ func output_get_name(type_data C.uintptr_t) *C.char {
 func output_create(settings *C.obs_data_t, output *C.obs_output_t) C.uintptr_t {
 	inPool := NewBoundedPool(10, defaultMaxPoolBufferSize)
 	outPool := NewBoundedPool(24, defaultMaxSendBufCap)
+	audioPool := NewBoundedPool(96, defaultMaxAudioBufCap)
 	h := &teleportOutput{
-		output:  output,
-		pool:    inPool,
-		outPool: outPool,
+		output:    output,
+		pool:      inPool,
+		outPool:   outPool,
+		audioPool: audioPool,
 	}
 	h.enc = newEncodePipeline(
 		defaultEncoderConfig(),
@@ -233,9 +236,7 @@ func output_raw_audio(data C.uintptr_t, frames *C.struct_audio_data) {
 		},
 	}
 
-	p.ToWAVE(info, frames.frames, frames.data)
-
-	h.SenderSendPacket(newOwnedSendPacket(p.Buffer, true))
+	h.SenderSendPacket(p.ToWAVEPooled(info, frames.frames, frames.data, h.audioPool))
 }
 
 //export output_get_dropped_frames

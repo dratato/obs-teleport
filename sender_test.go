@@ -482,13 +482,117 @@ func TestSenderAudioBufferSurvivesShortStall(t *testing.T) {
 	s.SenderAdd(srv)
 	defer s.SenderClose()
 
-	// 90 audio packets (~1.9s @ 48kHz/1024) must survive without dropping audio.
-	for i := 0; i < 90; i++ {
+	// 220 audio packets (~4.7s @ 48kHz/1024) must survive without dropping audio.
+	for i := 0; i < 220; i++ {
 		s.SenderSendPacket(newOwnedSendPacket(make([]byte, 8192), true))
 	}
 	st := s.SenderStats()
 	if st.DroppedAudio != 0 {
-		t.Fatalf("expected 0 audio drops for 90 packets under defaultMaxSendAudioPackets=%d, got %d", defaultMaxSendAudioPackets, st.DroppedAudio)
+		t.Fatalf("expected 0 audio drops for 220 packets under defaultMaxSendAudioPackets=%d, got %d", defaultMaxSendAudioPackets, st.DroppedAudio)
+	}
+}
+
+func TestTJEncoderUsesCompactOutPool(t *testing.T) {
+	w, h := 1920, 1080
+	inPool := NewBoundedPool(2, defaultMaxPoolBufferSize)
+	outPool := NewBoundedPool(4, defaultMaxSendBufCap)
+	enc := newTJEncoder()
+	defer enc.Close()
+	dec := newTJDecoder()
+	defer dec.Close()
+
+	ySize := w * h
+	cSize := (w / 2) * (h / 2)
+	raw := make([]byte, ySize+2*cSize)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			raw[y*w+x] = uint8((x + y) % 256)
+		}
+	}
+	p := &Packet{
+		Header:  Header{Timestamp: 99},
+		Quality: 75,
+		Image: &image.YCbCr{
+			Rect:           image.Rect(0, 0, w, h),
+			YStride:        w,
+			CStride:        w / 2,
+			Y:              raw[:ySize],
+			Cb:             raw[ySize : ySize+cSize],
+			Cr:             raw[ySize+cSize:],
+			SubsampleRatio: image.YCbCrSubsampleRatio420,
+		},
+	}
+
+	pkt, err := enc.Encode(p, outPool)
+	if err != nil {
+		t.Fatalf("encode 1080p failed: %v", err)
+	}
+	bufCap := pkt.buf.Cap()
+	if bufCap >= 1*1024*1024 {
+		pkt.release()
+		t.Fatalf("outPool buffer cap too large: got %d bytes (expected compact < 1 MiB, not tj3JPEGBufSize ~6 MiB)", bufCap)
+	}
+	rxPkt := &Packet{Buffer: append([]byte(nil), pkt.data[jpegWireHeaderBytes:]...)}
+	pkt.release()
+	if _, err := dec.Decode(rxPkt, inPool); err != nil {
+		t.Fatalf("decode 1080p failed: %v", err)
+	}
+	if rxPkt.Image.Bounds().Dx() != w || rxPkt.Image.Bounds().Dy() != h {
+		rxPkt.releaseBuffers(inPool)
+		t.Fatalf("decoded bounds mismatch: %v", rxPkt.Image.Bounds())
+	}
+	rxPkt.releaseBuffers(inPool)
+}
+
+func TestSenderOverloadWarningTracksPeakAfterDrain(t *testing.T) {
+	cfg := senderConfig{
+		MaxVideoPackets: 2,
+		MaxAudioPackets: 4,
+		MaxBytes:        1024 * 1024,
+		WriteTimeout:    time.Second,
+		LogInterval:     50 * time.Millisecond,
+	}
+	srv, cli := net.Pipe()
+	defer cli.Close()
+	defer srv.Close()
+
+	var mu sync.Mutex
+	var warns []string
+	cl := newSenderClient(srv, cfg, func(level int, msg string) {
+		if level == logLevelWarning {
+			mu.Lock()
+			warns = append(warns, msg)
+			mu.Unlock()
+		}
+	})
+	defer cl.close()
+
+	// Fill with 3 video packets -> drops 1 (depth=2, bytes=2048) -> immediate first warning.
+	for i := 0; i < 3; i++ {
+		cl.enqueue(newOwnedSendPacket(make([]byte, 1024), false))
+	}
+	// Trigger another drop inside LogInterval (suppressed until interval elapses).
+	cl.enqueue(newOwnedSendPacket(make([]byte, 1024), false))
+	// Drain completely back to empty.
+	for i := 0; i < 2; i++ {
+		if p := cl.next(); p != nil {
+			p.release()
+		}
+	}
+	time.Sleep(70 * time.Millisecond)
+	// Enqueue one normal packet after drain (depth=1, bytes=512).
+	cl.enqueue(newOwnedSendPacket(make([]byte, 512), false))
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 warnings, got %d: %v", len(warns), warns)
+	}
+	if !bytes.Contains([]byte(warns[0]), []byte("depth=2 peak_depth=2 bytes=2048 peak_bytes=2048 dropped_video=1 dropped_audio=0")) {
+		t.Fatalf("unexpected warn[0]: %q", warns[0])
+	}
+	if !bytes.Contains([]byte(warns[1]), []byte("depth=1 peak_depth=2 bytes=512 peak_bytes=2048 dropped_video=1 dropped_audio=0")) {
+		t.Fatalf("unexpected warn[1]: %q", warns[1])
 	}
 }
 

@@ -35,9 +35,9 @@ import (
 
 const (
 	defaultMaxSendVideoPackets = 16
-	defaultMaxSendAudioPackets = 96
+	defaultMaxSendAudioPackets = 240
 	defaultMaxSendBytes        = 16 * 1024 * 1024
-	defaultMaxSendBufCap       = 8 * 1024 * 1024
+	defaultMaxSendBufCap       = 1 * 1024 * 1024
 	defaultWriteTimeout        = 2 * time.Second
 	defaultSenderLogInterval   = 2 * time.Second
 )
@@ -123,20 +123,22 @@ func (p *sendPacket) release() {
 }
 
 type senderClient struct {
-	conn         net.Conn
-	addr         string
-	cfg          senderConfig
-	logFn        func(level int, msg string)
-	mu           sync.Mutex
-	cond         *sync.Cond
-	closed       bool
-	queue        []*sendPacket
-	videoCount   int
-	audioCount   int
-	queuedBytes  int64
-	lastWarnTime time.Time
-	warnDropVid  uint64
-	warnDropAud  uint64
+	conn          net.Conn
+	addr          string
+	cfg           senderConfig
+	logFn         func(level int, msg string)
+	mu            sync.Mutex
+	cond          *sync.Cond
+	closed        bool
+	queue         []*sendPacket
+	videoCount    int
+	audioCount    int
+	queuedBytes   int64
+	lastWarnTime  time.Time
+	warnDropVid   uint64
+	warnDropAud   uint64
+	warnPeakDepth int
+	warnPeakBytes int64
 
 	sentVideo      atomic.Uint64
 	sentAudio      atomic.Uint64
@@ -255,15 +257,26 @@ func (cl *senderClient) enqueue(p *sendPacket) {
 		cl.peakQueueBytes.Store(cl.queuedBytes)
 	}
 
+	if cl.warnDropVid > 0 || cl.warnDropAud > 0 {
+		if len(cl.queue) > cl.warnPeakDepth {
+			cl.warnPeakDepth = len(cl.queue)
+		}
+		if cl.queuedBytes > cl.warnPeakBytes {
+			cl.warnPeakBytes = cl.queuedBytes
+		}
+	}
+
 	if (cl.warnDropVid > 0 || cl.warnDropAud > 0) &&
 		(cl.lastWarnTime.IsZero() || now.Sub(cl.lastWarnTime) >= cl.cfg.LogInterval) {
 		cl.lastWarnTime = now
 		warnMsg = fmt.Sprintf(
-			"send queue overloaded [%s]: depth=%d bytes=%d dropped_video=%d dropped_audio=%d",
-			cl.addr, len(cl.queue), cl.queuedBytes, cl.warnDropVid, cl.warnDropAud,
+			"send queue overloaded [%s]: depth=%d peak_depth=%d bytes=%d peak_bytes=%d dropped_video=%d dropped_audio=%d",
+			cl.addr, len(cl.queue), cl.warnPeakDepth, cl.queuedBytes, cl.warnPeakBytes, cl.warnDropVid, cl.warnDropAud,
 		)
 		cl.warnDropVid = 0
 		cl.warnDropAud = 0
+		cl.warnPeakDepth = 0
+		cl.warnPeakBytes = 0
 	}
 
 	cl.cond.Signal()
