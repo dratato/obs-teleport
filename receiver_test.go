@@ -1011,6 +1011,9 @@ func TestReceiverResetsAVRelTSOnDiscontinuity(t *testing.T) {
 	rx.Enqueue(makeAudioPacket(base+uint64(10*time.Millisecond), 256))
 	rx.Enqueue(makeVideoPacket(base+uint64(16*time.Millisecond), 512, 1024))
 	rx.Enqueue(makeAudioPacket(base+uint64(30*time.Millisecond), 256))
+	waitForCondition(t, time.Second, func() bool {
+		return rx.Stats().DecodedVideo == 2
+	}, "initial video frames decoded before advancing clock")
 	clock.Advance(300 * time.Millisecond)
 	rx.mu.Lock()
 	rx.cond.Broadcast()
@@ -1024,6 +1027,9 @@ func TestReceiverResetsAVRelTSOnDiscontinuity(t *testing.T) {
 	prevDelivered := rx.Stats().DeliveredVideo
 	rx.Enqueue(makeVideoPacket(base+uint64(10*time.Second), 512, 1024))
 	rx.Enqueue(makeVideoPacket(base+uint64(10*time.Second+16*time.Millisecond), 512, 1024))
+	waitForCondition(t, time.Second, func() bool {
+		return rx.Stats().DecodedVideo >= 3
+	}, "post-jump video decoded before advancing clock")
 	// Advance past AVSyncWait so video-only post-jump frame delivers without waiting for audio.
 	clock.Advance(300 * time.Millisecond)
 	rx.mu.Lock()

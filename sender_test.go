@@ -857,3 +857,52 @@ func TestEncodePipelineOverloadWarningTracksPeakAfterDrain(t *testing.T) {
 		t.Fatalf("warning[1]=%q, want %q", warns[1], want2)
 	}
 }
+
+func TestSenderFlushesPendingDropsOnClose(t *testing.T) {
+	srv, cli := net.Pipe()
+	defer cli.Close()
+
+	var warnMu sync.Mutex
+	var warns []string
+	cl := newSenderClient(srv, senderConfig{
+		MaxVideoPackets: 2,
+		MaxAudioPackets: 8,
+		MaxBytes:        1024 * 1024,
+		WriteTimeout:    time.Second,
+		LogInterval:     time.Hour,
+	}, func(level int, msg string) {
+		if level == logLevelWarning {
+			warnMu.Lock()
+			warns = append(warns, msg)
+			warnMu.Unlock()
+		}
+	})
+
+	// Fill queue (2) and trigger 1st drop -> immediate initial warning.
+	// Trigger 2 more drops within LogInterval -> suppressed until close().
+	for i := 0; i < 5; i++ {
+		pkt := newOwnedSendPacket(make([]byte, 100), false)
+		cl.enqueue(pkt)
+		pkt.release()
+	}
+
+	warnMu.Lock()
+	if len(warns) != 1 {
+		warnMu.Unlock()
+		t.Fatalf("expected 1 initial warning before close, got %d: %v", len(warns), warns)
+	}
+	warnMu.Unlock()
+
+	cl.close()
+	cl.close() // repeated close must not emit a duplicate summary
+
+	warnMu.Lock()
+	defer warnMu.Unlock()
+	if len(warns) != 2 {
+		t.Fatalf("expected 2 warnings (initial + close flush), got %d: %v", len(warns), warns)
+	}
+	wantClose := "send queue overloaded [" + cl.addr + "]: depth=2 peak_depth=2 bytes=200 peak_bytes=200 dropped_video=2 dropped_audio=0 (close)"
+	if warns[1] != wantClose {
+		t.Fatalf("close warning=%q, want %q", warns[1], wantClose)
+	}
+}

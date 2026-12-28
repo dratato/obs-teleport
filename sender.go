@@ -303,12 +303,24 @@ func (cl *senderClient) next() *sendPacket {
 }
 
 func (cl *senderClient) close() {
+	var warnMsg string
+
 	cl.mu.Lock()
 	if cl.closed {
 		cl.mu.Unlock()
 		return
 	}
 	cl.closed = true
+	if cl.warnDropVid > 0 || cl.warnDropAud > 0 {
+		warnMsg = fmt.Sprintf(
+			"send queue overloaded [%s]: depth=%d peak_depth=%d bytes=%d peak_bytes=%d dropped_video=%d dropped_audio=%d (close)",
+			cl.addr, len(cl.queue), cl.warnPeakDepth, cl.queuedBytes, cl.warnPeakBytes, cl.warnDropVid, cl.warnDropAud,
+		)
+		cl.warnDropVid = 0
+		cl.warnDropAud = 0
+		cl.warnPeakDepth = 0
+		cl.warnPeakBytes = 0
+	}
 	toRelease := make([]*sendPacket, len(cl.queue))
 	copy(toRelease, cl.queue)
 	for i := range cl.queue {
@@ -324,6 +336,9 @@ func (cl *senderClient) close() {
 	_ = cl.conn.Close()
 	for _, dp := range toRelease {
 		dp.release()
+	}
+	if warnMsg != "" && cl.logFn != nil {
+		cl.logFn(logLevelWarning, warnMsg)
 	}
 }
 
